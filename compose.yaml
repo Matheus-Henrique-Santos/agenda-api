@@ -29,6 +29,9 @@ services:
       DEV_SEED: ${DEV_SEED:-true}
       AUTO_MIGRATE: "true"
       DATABASE_URL: postgres://agenda:agenda@db:5432/agenda
+    extra_hosts:
+      # Receptor de webhook rodando no PC (fora de produção): http://host.docker.internal:<porta>
+      - "host.docker.internal:host-gateway"
     ports:
       - "127.0.0.1:${APP_PORT:-8110}:8110"
     healthcheck:

@@ -8,7 +8,7 @@ API de agenda plugável: **recursos** (profissional, box de oficina, sala), **ex
 
 1. Node 24 + TypeScript + Fastify 5 + zod 4; PostgreSQL 17 é a fonte da verdade (concorrência resolvida no banco, sem Redis).
 2. Multi-cliente por chave de API `ag_…` (só o SHA-256 fica no banco), com escopos; recurso de outro cliente responde **404**.
-3. `Idempotency-Key` em todo POST: a chave é reservada no banco antes da operação, então repetir (mesmo ao mesmo tempo) devolve o mesmo resultado.
+3. `Idempotency-Key` nos POST que criam o que não pode duplicar — `POST /v1/resources` e `POST /v1/bookings`: a chave é reservada no banco antes da operação, então repetir (mesmo ao mesmo tempo) devolve o mesmo resultado. Nas demais rotas o cabeçalho é ignorado (cancelar já é idempotente; antes de repetir `POST /v1/webhooks` após timeout, confira `GET /v1/webhooks`).
 4. Erros em `application/problem+json` com `code` estável **e** `error: {code, message}` (contrato que os adaptadores já leem).
 5. Horários guardados em minutos no fuso IANA de cada recurso; intervalos sobrepostos são recusados com 422.
 
@@ -128,7 +128,7 @@ X-Agenda-Signature: t=1795528800,v1=3a9f…
 - **Assinatura**: `v1 = HMAC-SHA256(secret, "<t>.<corpo cru>")` em hex; recuse `t` com mais de 5 minutos de diferença. É o formato que o `WebhookSignature` do Torque já confere.
 - **Entrega**: resposta 2xx confirma; qualquer outra coisa (ou rede) tenta de novo em 30 s, 1 min, 2 min… (dobra, teto 6 h), até 8 tentativas → `failed`. Entregas saem em paralelo: ordene pelo `created_at` do evento e deduplique pelo `id`.
 - **Lembretes**: cada recurso tem `reminder_offsets` (minutos antes do início, padrão `[1440]` = 24 h; até 5 valores de 5 min a 30 dias; `[]` desliga). Quando a reserva confirmada entra na antecedência, sai **um** `booking.reminder` com `data.reminder_offset_minutes`. Mover a reserva gera o lembrete do novo horário; cancelada não lembra. A busca roda a cada `REMINDERS_POLL_MS` (padrão 30 s) e a chave (reserva, antecedência, horário) impede repetição mesmo com várias instâncias.
-- **Anti-SSRF**: em produção a URL precisa ser `https` e resolver só para IPs públicos; o IP conferido é o mesmo usado na conexão (sem DNS rebinding). Fora de produção, receptor local é aceito (`WEBHOOKS_ALLOW_PRIVATE`).
+- **Anti-SSRF**: em produção a URL precisa ser `https` e resolver só para IPs públicos; o IP conferido é o mesmo usado na conexão (sem DNS rebinding). Fora de produção, receptor local é aceito (`WEBHOOKS_ALLOW_PRIVATE`). Como a API roda em container, `localhost` é o próprio container: para um receptor no seu PC use `http://host.docker.internal:<porta>/...` (funciona no Docker Desktop e, pelo `extra_hosts` do compose, no Docker Engine do WSL).
 
 **Idempotency-Key** (1–200 caracteres ASCII visíveis, por cliente): o mesmo pedido com a mesma chave devolve **200** com o mesmo corpo e o cabeçalho `Idempotent-Replayed: true`; a mesma chave com outro corpo → **422** `idempotency_key_reused`. Se a operação falhar, a chave fica livre para nova tentativa.
 

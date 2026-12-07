@@ -74,8 +74,9 @@ export async function deliverDue(
        FROM webhooks w
       WHERE d.webhook_id = w.id
         AND w.active
-        AND d.id IN (SELECT id FROM webhook_deliveries WHERE status = 'pending' AND next_attempt_at <= now()
-                      ORDER BY next_attempt_at FOR UPDATE SKIP LOCKED LIMIT $1)
+        AND d.id IN (SELECT p.id FROM webhook_deliveries p JOIN webhooks pw ON pw.id = p.webhook_id AND pw.active
+                      WHERE p.status = 'pending' AND p.next_attempt_at <= now()
+                      ORDER BY p.next_attempt_at FOR UPDATE OF p SKIP LOCKED LIMIT $1)
       RETURNING d.id, d.event, d.payload, d.attempts, w.url, w.secret`,
     [limite],
   );

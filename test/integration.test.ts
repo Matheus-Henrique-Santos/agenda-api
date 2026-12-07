@@ -639,6 +639,31 @@ describe('webhooks de reservas', () => {
       expect((await app.inject({ method: 'DELETE', url: `/v1/webhooks/${webhookId}`, headers: auth(outro) })).statusCode).toBe(404);
       expect((await app.inject({ method: 'DELETE', url: `/v1/webhooks/${webhookId}`, headers: auth(k) })).statusCode).toBe(204);
       expect((await app.inject({ method: 'POST', url: '/v1/webhooks', headers: auth(chaveA), payload: { url } })).statusCode).toBe(403);
+
+      // Regressão: pendentes de webhook desativado viram failed e não travam a fila dos outros.
+      const restantes = (await app.inject({ method: 'GET', url: `/v1/webhooks/${webhookId}/deliveries`, headers: auth(k) })).json().data;
+      expect(restantes.filter((d: { status: string }) => d.status === 'pending')).toHaveLength(0);
+      expect(restantes[0]).toMatchObject({ status: 'failed', last_error: 'webhook desativado' });
+      // Pendente "órfã" antiga (como as gravadas antes da correção) não pode ocupar o LIMIT.
+      await db.query(
+        `INSERT INTO webhook_deliveries (webhook_id, event, payload, next_attempt_at)
+         SELECT $1, 'booking.created', '{"created_at":"2027-01-01T00:00:00Z","data":{}}'::jsonb, now() - interval '1 day'
+           FROM generate_series(1, 3)`,
+        [webhookId],
+      );
+      responder = 200;
+      const novo = (await app.inject({ method: 'POST', url: '/v1/webhooks', headers: auth(k), payload: { url } })).json();
+      recebidos.length = 0;
+      await app.inject({
+        method: 'POST',
+        url: '/v1/bookings',
+        headers: auth(k),
+        payload: { resource_id: recurso, starts_at: '2027-05-26T09:00:00-03:00', ends_at: '2027-05-26T10:00:00-03:00' },
+      });
+      // LIMIT 1: com o bug, a órfã mais antiga ocupava a vaga e a rodada voltava 0 para sempre.
+      while ((await deliverDue({ db, config }, 1)) > 0);
+      expect(recebidos.map((r) => JSON.parse(r.body).type)).toContain('booking.created');
+      expect(novo.id).not.toBe(webhookId);
     } finally {
       receptor.close();
     }

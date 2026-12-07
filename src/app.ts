@@ -92,7 +92,7 @@ const SUCESSO: Record<string, Record<string, string>> = {
 const ERROS: Record<string, string> = {
   400: 'Requisição inválida (`invalid_request`, com `errors` por campo)',
   401: 'Sem chave ou chave inválida (`unauthorized`)',
-  403: 'A chave não tem o escopo exigido (`insufficient_scope`)',
+  403: 'A chave não tem o escopo exigido (`forbidden`, com `requiredScope`)',
   404: 'Não existe ou é de outro cliente',
   409: 'Conflito: horário ocupado (`slot_unavailable`) ou `external_ref` repetido',
   422: 'Regra violada (ver `code`: `outside_hours`, `overlapping_intervals`, `idempotency_key_reused`…)',

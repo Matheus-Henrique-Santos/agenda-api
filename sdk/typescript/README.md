@@ -25,21 +25,24 @@ const { resource } = await agenda.createResource(
   'torque-bay-3',
 );
 await agenda.setHours(resource.id, [
-  { weekday: 1, start: '08:00', end: '12:00' },
+  { weekday: 1, start: '08:00', end: '12:00' }, // segunda-feira (0 = domingo)
   { weekday: 1, start: '13:00', end: '18:00' },
 ]);
 
-// Horários livres de 60 min e reserva
-const livres = await agenda.availability(resource.id, '2026-12-08T00:00:00-03:00', '2026-12-09T00:00:00-03:00', 60);
+// Horários livres de 60 min numa segunda-feira e reserva do primeiro
+const livres = await agenda.availability(resource.id, '2027-05-24T00:00:00-03:00', '2027-05-25T00:00:00-03:00', 60);
+const primeiro = livres[0];
+if (!primeiro) throw new Error('Sem horário livre nesse dia (feriado, exceção ou agenda cheia).');
 try {
   const { booking } = await agenda.book(
-    { resource_id: resource.id, starts_at: livres[0]!.starts_at, ends_at: livres[0]!.ends_at, external_ref: 'os-42' },
+    { resource_id: resource.id, starts_at: primeiro.starts_at, ends_at: primeiro.ends_at, external_ref: 'os-42' },
     'os-42-agendamento', // repetir com a mesma chave devolve a mesma reserva
   );
-  await agenda.moveBooking(booking.id, { starts_at: '2026-12-08T14:00:00-03:00', ends_at: '2026-12-08T15:00:00-03:00' });
+  await agenda.moveBooking(booking.id, { starts_at: '2027-05-24T14:00:00-03:00', ends_at: '2027-05-24T15:00:00-03:00' });
 } catch (e) {
   if (e instanceof AgendaError && e.slotUnavailable) {/* alguém reservou antes: ofereça outro horário */}
-  if (e instanceof AgendaError && e.code === 'outside_hours') {/* fora do expediente ou feriado */}
+  else if (e instanceof AgendaError && e.code === 'outside_hours') {/* fora do expediente ou feriado */}
+  else throw e;
 }
 ```
 

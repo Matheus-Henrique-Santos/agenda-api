@@ -80,7 +80,13 @@ export function webhooksRoutes({ db, config }: Deps): FastifyPluginAsync {
 
     app.delete('/v1/webhooks/:id', { ...escopo, schema: { params } }, async (request, reply) => {
       await owned(request.client.id, request.params.id);
-      await db.query('UPDATE webhooks SET active = false WHERE id = $1', [request.params.id]);
+      // Desativa e encerra as entregas pendentes: elas não podem mais sair e não devem ocupar a fila.
+      await db.query(
+        `WITH w AS (UPDATE webhooks SET active = false WHERE id = $1 RETURNING id)
+         UPDATE webhook_deliveries SET status = 'failed', last_error = 'webhook desativado'
+          WHERE webhook_id IN (SELECT id FROM w) AND status = 'pending'`,
+        [request.params.id],
+      );
       return reply.code(204).send();
     });
 
