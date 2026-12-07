@@ -131,6 +131,16 @@ jobs:
           curl -fsS -X POST "localhost:8110/v1/bookings/$reserva/cancel" -H "$H" -H "$J" | jq -e '.status == "cancelled"'
           curl -fsS "localhost:8110/v1/bookings?external_ref=torque:workshop:1:bay:1&status=cancelled" -H "$H" | jq -e --arg id "$reserva" '.data[0].id == $id'
           test "$(livres | jq length)" = 13
+          wh=$(curl -fsS localhost:8110/v1/webhooks -H "$H" -H "$J" -d '{"url":"http://127.0.0.1:9/agenda"}' | tee wh.json | jq -r .id)
+          jq -e '.secret | startswith("whsec_")' wh.json
+          curl -fsS localhost:8110/v1/bookings -H "$H" -H "$J" \
+            -d "{\"resource_id\":\"$box\",\"starts_at\":\"2027-05-24T08:00:00-03:00\",\"ends_at\":\"2027-05-24T09:00:00-03:00\"}" > /dev/null
+          # Receptor inexistente: a entrega falha, fica registrada e é reagendada (o laço do serve roda sozinho).
+          for _ in $(seq 1 20); do
+            [ "$(curl -fsS "localhost:8110/v1/webhooks/$wh/deliveries" -H "$H" | jq '.data[0].attempts')" -ge 1 ] && break
+            sleep 0.5
+          done
+          curl -fsS "localhost:8110/v1/webhooks/$wh/deliveries" -H "$H" | jq -e '.data[0] | .event == "booking.created" and .status == "pending" and .attempts >= 1 and .last_error != null'
       - name: Reinício mantém o seed idempotente
         run: |
           docker compose restart api

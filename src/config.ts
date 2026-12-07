@@ -12,6 +12,12 @@ const esquema = z.object({
   DATABASE_URL: z.string().min(1, 'DATABASE_URL é obrigatória'),
   AUTO_MIGRATE: booleano,
   DEV_SEED: booleano,
+  // Destino de webhook em rede privada: padrão liberado fora de production (receptor local) e bloqueado nela.
+  WEBHOOKS_ALLOW_PRIVATE: z
+    .enum(['true', 'false', '1', '0'])
+    .optional()
+    .transform((v) => (v === undefined ? undefined : v === 'true' || v === '1')),
+  WEBHOOKS_POLL_MS: z.coerce.number().int().min(100).max(60_000).default(1000),
 });
 
 export type Config = z.infer<typeof esquema>;

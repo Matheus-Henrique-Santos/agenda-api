@@ -89,6 +89,9 @@ Autenticação: `Authorization: Bearer ag_…`. JSON em snake_case. Escopos: `re
 | `GET` | `/v1/bookings` | Lista (`?resource=`, `?from=&to=` sobrepostas ao período, `?external_ref=`, `?status=confirmed\|cancelled`, `?limit=`, `?cursor=`) → `{data, next_cursor}` |
 | `GET` / `PATCH` | `/v1/bookings/{id}` | Lê / move (`resource_id`, `starts_at`, `ends_at`, mesmas regras de uma reserva nova) ou altera `external_ref`/`metadata` |
 | `POST` | `/v1/bookings/{id}/cancel` | Cancela (sem corpo); cancelar de novo devolve **200** com a mesma reserva |
+| `POST` | `/v1/webhooks` | `{url, events?}` (padrão: todos) → **201** com `secret` (`whsec_…`, mostrado só aqui) |
+| `GET` / `DELETE` | `/v1/webhooks`, `/v1/webhooks/{id}` | Lista (sem o segredo) / desativa → 204 |
+| `GET` | `/v1/webhooks/{id}/deliveries` | Últimas 50 entregas: `status` (`pending`/`delivered`/`failed`), `attempts`, `last_status`, `last_error`, `next_attempt_at` |
 
 ### Feriados e disponibilidade
 
@@ -105,6 +108,24 @@ Autenticação: `Authorization: Bearer ag_…`. JSON em snake_case. Escopos: `re
 - **Expediente**: com expediente cadastrado, a reserva precisa caber inteira num intervalo do dia (ou da exceção da data), fora de feriado → senão **422** `outside_hours`. **Recurso sem expediente** (como o Torque e o ZenFisio criam) aceita qualquer horário: o sistema de origem cuida do horário de funcionamento e a agenda garante a capacidade; exceções cadastradas na data continuam valendo.
 - **Mover** (`PATCH`) segue as mesmas regras, pode trocar de recurso e não conflita com o próprio horário; se o destino estiver ocupado, a reserva original fica como estava. Reserva cancelada não muda (**409** `booking_cancelled`).
 - `external_ref` é a referência no sistema de origem (`zenfisio:appointment:123`), usada para achar reservas pela listagem.
+
+### Webhooks
+
+Eventos: `booking.created`, `booking.moved` (mudou horário ou recurso), `booking.cancelled` (só na primeira vez) e `booking.reminder` (fase seguinte). O evento é gravado **na mesma transação** da reserva: pedido recusado (409/422) não gera evento.
+
+```http
+POST /agenda HTTP/1.1
+X-Agenda-Event: booking.created
+X-Agenda-Delivery: 5f0c…
+X-Agenda-Signature: t=1795528800,v1=3a9f…
+
+{"id":"5f0c…","type":"booking.created","created_at":"2027-05-24T12:00:00.123456Z",
+ "data":{"id":"…","resource_id":"…","starts_at":"2027-05-24T09:00:00-03:00","ends_at":"…","status":"confirmed","external_ref":"torque:workshop:1:bay:1","metadata":{}}}
+```
+
+- **Assinatura**: `v1 = HMAC-SHA256(secret, "<t>.<corpo cru>")` em hex; recuse `t` com mais de 5 minutos de diferença. É o formato que o `WebhookSignature` do Torque já confere.
+- **Entrega**: resposta 2xx confirma; qualquer outra coisa (ou rede) tenta de novo em 30 s, 1 min, 2 min… (dobra, teto 6 h), até 8 tentativas → `failed`. Entregas saem em paralelo: ordene pelo `created_at` do evento e deduplique pelo `id`.
+- **Anti-SSRF**: em produção a URL precisa ser `https` e resolver só para IPs públicos; o IP conferido é o mesmo usado na conexão (sem DNS rebinding). Fora de produção, receptor local é aceito (`WEBHOOKS_ALLOW_PRIVATE`).
 
 **Idempotency-Key** (1–200 caracteres ASCII visíveis, por cliente): o mesmo pedido com a mesma chave devolve **200** com o mesmo corpo e o cabeçalho `Idempotent-Replayed: true`; a mesma chave com outro corpo → **422** `idempotency_key_reused`. Se a operação falhar, a chave fica livre para nova tentativa.
 
@@ -124,13 +145,14 @@ Todo erro é `application/problem+json`:
 | 400 | `invalid_idempotency_key`, `invalid_cursor` | Cabeçalho ou cursor inválido |
 | 401 | `unauthorized` | Sem chave, chave inválida ou desativada |
 | 403 | `forbidden` | Falta o escopo (`requiredScope`) |
-| 404 | `resource_not_found`, `booking_not_found`, `exception_not_found`, `holiday_not_found` | Não existe ou é de outro cliente |
+| 404 | `resource_not_found`, `booking_not_found`, `webhook_not_found`, `exception_not_found`, `holiday_not_found` | Não existe ou é de outro cliente |
 | 409 | `external_ref_taken` | Já há recurso com esse `external_ref` (`resource_id` aponta qual) |
 | 409 | `exception_exists`, `holiday_exists` | Já há exceção (ou feriado do cliente) nessa data |
 | 409 | `slot_unavailable` | Horário lotado no recurso (`resource_id` aponta qual) |
 | 409 | `booking_cancelled` | Tentativa de mover reserva cancelada |
 | 422 | `overlapping_intervals`, `invalid_interval`, `invalid_exception`, `idempotency_key_reused` | Regra violada |
 | 422 | `invalid_range` | Em `availability`: `to` antes de `from` ou mais de 62 dias; em reservas: fim antes do início ou mais de 24 horas |
+| 422 | `insecure_webhook_url`, `webhook_url_not_allowed` | Webhook em produção sem https ou apontando para rede privada |
 | 422 | `outside_hours`, `resource_inactive` | Reserva fora do expediente/feriado/dia fechado, ou recurso desativado |
 
 ## Desenvolvimento
@@ -148,7 +170,8 @@ O CI roda tipos, testes, auditoria, ShellCheck/PSScriptAnalyzer/Pester dos scrip
 - [x] A — chave de API, recursos, expediente e exceções, scripts de 1 comando
 - [x] B — feriados nacionais/estaduais/do cliente (Páscoa, Carnaval, Corpus Christi) e disponibilidade
 - [x] C — reservas com capacidade e sem sobreposição sob concorrência (mover, cancelar, listar)
-- [ ] D — webhooks assinados (HMAC) e lembretes
+- [x] D1 — webhooks assinados (HMAC) das reservas, com reentrega e anti-SSRF
+- [ ] D2 — lembretes (`booking.reminder`)
 - [ ] E — OpenAPI 3.1 + Swagger UI, SDK TypeScript e pacote Laravel
 
 ## Licença

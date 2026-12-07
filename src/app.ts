@@ -9,6 +9,7 @@ import { healthRoutes } from './routes/health.js';
 import { holidaysRoutes } from './routes/holidays.js';
 import { meRoutes } from './routes/me.js';
 import { resourcesRoutes } from './routes/resources.js';
+import { webhooksRoutes } from './routes/webhooks.js';
 
 export interface Deps {
   config: Config;
@@ -57,5 +58,6 @@ export async function buildApp(deps: Deps, opcoes: { logger?: boolean } = {}): P
   await app.register(holidaysRoutes(deps));
   await app.register(availabilityRoutes(deps));
   await app.register(bookingsRoutes(deps));
+  await app.register(webhooksRoutes(deps));
   return app;
 }

@@ -5,6 +5,7 @@ import { createClient, seedDevClient } from './clients.js';
 import { loadConfig } from './config.js';
 import { createPool, migrate } from './db.js';
 import { DEV_KEY, parseScopes } from './keys.js';
+import { startDeliveryLoop } from './webhooks.js';
 
 async function serve(): Promise<void> {
   const config = loadConfig();
@@ -15,8 +16,10 @@ async function serve(): Promise<void> {
     console.log(`chave dev ${criado ? 'criada' : 'já existe'}: ${DEV_KEY} (cliente "Matheus"; só desenvolvimento)`);
   }
   const app = await buildApp({ config, db }, { logger: true });
+  const pararEntregas = startDeliveryLoop({ db, config }, config.WEBHOOKS_POLL_MS, (m, e) => app.log.error({ err: e }, m));
   const encerrar = async () => {
     await app.close();
+    await pararEntregas();
     await db.end();
     process.exit(0);
   };

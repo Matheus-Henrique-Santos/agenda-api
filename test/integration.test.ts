@@ -1,11 +1,14 @@
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import type { FastifyInstance } from 'fastify';
+import { createServer, type IncomingHttpHeaders } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app.js';
 import { createClient, seedDevClient } from '../src/clients.js';
 import { loadConfig } from '../src/config.js';
 import { createPool, migrate, type Db } from '../src/db.js';
 import { DEV_KEY } from '../src/keys.js';
+import { deliverDue, sign } from '../src/webhooks.js';
 
 let pg: StartedPostgreSqlContainer;
 let db: Db;
@@ -549,5 +552,107 @@ describe('reservas', () => {
     const r = await reservar(chaveA, { resource_id: id, starts_at: em('10:00'), ends_at: em('11:00') });
     expect(r.statusCode).toBe(403);
     expect(r.json().requiredScope).toBe('bookings:write');
+  });
+});
+
+describe('webhooks de reservas', () => {
+  it('created/moved/cancelled assinados, na transação da reserva, só para o cliente dono; falha reagenda', async () => {
+    const recebidos: Array<{ headers: IncomingHttpHeaders; body: string }> = [];
+    let responder = 200;
+    const receptor = createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        recebidos.push({ headers: req.headers, body });
+        res.writeHead(responder).end();
+      });
+    });
+    await new Promise<void>((ok) => receptor.listen(0, '127.0.0.1', ok));
+    const url = `http://127.0.0.1:${(receptor.address() as AddressInfo).port}/agenda`;
+    const config = loadConfig({ DATABASE_URL: pg.getConnectionUri(), APP_ENV: 'test' });
+    try {
+      const escopos = ['resources:read', 'resources:write', 'bookings:read', 'bookings:write', 'webhooks:manage'] as const;
+      const k = (await createClient(db, 'Oficina webhooks', [...escopos])).key;
+      const outro = (await createClient(db, 'Outro webhooks', [...escopos])).key;
+      const criado = await app.inject({ method: 'POST', url: '/v1/webhooks', headers: auth(k), payload: { url } });
+      expect(criado.statusCode).toBe(201);
+      const { id: webhookId, secret } = criado.json();
+      expect(secret).toMatch(/^whsec_/);
+      expect((await app.inject({ method: 'GET', url: '/v1/webhooks', headers: auth(k) })).json().data[0]).not.toHaveProperty('secret');
+      await app.inject({ method: 'POST', url: '/v1/webhooks', headers: auth(outro), payload: { url, events: ['booking.created'] } });
+
+      const { id: recurso } = (await criarRecurso(k, { name: 'Box webhook' })).json();
+      const reserva = (
+        await app.inject({
+          method: 'POST',
+          url: '/v1/bookings',
+          headers: auth(k),
+          payload: { resource_id: recurso, starts_at: '2027-05-24T09:00:00-03:00', ends_at: '2027-05-24T10:00:00-03:00', external_ref: 'torque:workshop:1:bay:1' },
+        })
+      ).json();
+      // Conflito (409) não gera evento: a transação voltou.
+      await app.inject({
+        method: 'POST',
+        url: '/v1/bookings',
+        headers: auth(k),
+        payload: { resource_id: recurso, starts_at: '2027-05-24T09:00:00-03:00', ends_at: '2027-05-24T10:00:00-03:00' },
+      });
+      await app.inject({ method: 'PATCH', url: `/v1/bookings/${reserva.id}`, headers: auth(k), payload: { metadata: { so: 'metadados' } } });
+      await app.inject({ method: 'PATCH', url: `/v1/bookings/${reserva.id}`, headers: auth(k), payload: { starts_at: '2027-05-24T11:00:00-03:00', ends_at: '2027-05-24T12:00:00-03:00' } });
+      await app.inject({ method: 'POST', url: `/v1/bookings/${reserva.id}/cancel`, headers: auth(k) });
+      await app.inject({ method: 'POST', url: `/v1/bookings/${reserva.id}/cancel`, headers: auth(k) });
+
+      while ((await deliverDue({ db, config })) > 0);
+      // As entregas saem em paralelo: a ordem de chegada não é garantida, o created_at do evento é.
+      recebidos.sort((x, y) => (JSON.parse(x.body).created_at < JSON.parse(y.body).created_at ? -1 : 1));
+      expect(recebidos.map((r) => JSON.parse(r.body).type)).toEqual(['booking.created', 'booking.moved', 'booking.cancelled']);
+      for (const r of recebidos) {
+        const assinatura = String(r.headers['x-agenda-signature']);
+        const t = Number(/t=(\d+)/.exec(assinatura)![1]);
+        expect(Math.abs(t - Date.now() / 1000)).toBeLessThan(60);
+        expect(assinatura).toBe(sign(secret, r.body, t));
+        const corpo = JSON.parse(r.body);
+        expect(corpo).toMatchObject({ id: r.headers['x-agenda-delivery'], data: { id: reserva.id, resource_id: recurso, external_ref: 'torque:workshop:1:bay:1' } });
+      }
+      expect(JSON.parse(recebidos[1]!.body).data.starts_at).toBe('2027-05-24T11:00:00-03:00');
+      expect(JSON.parse(recebidos[2]!.body).data.status).toBe('cancelled');
+
+      // Receptor fora do ar (500): fica pending com attempts=1 e próxima tentativa no futuro.
+      responder = 500;
+      const segunda = (
+        await app.inject({
+          method: 'POST',
+          url: '/v1/bookings',
+          headers: auth(k),
+          payload: { resource_id: recurso, starts_at: '2027-05-25T09:00:00-03:00', ends_at: '2027-05-25T10:00:00-03:00' },
+        })
+      ).json();
+      expect(segunda.id).toBeDefined();
+      while ((await deliverDue({ db, config })) > 0);
+      const entregas = (await app.inject({ method: 'GET', url: `/v1/webhooks/${webhookId}/deliveries`, headers: auth(k) })).json().data;
+      expect(entregas[0]).toMatchObject({ event: 'booking.created', status: 'pending', attempts: 1, last_status: 500 });
+      expect(new Date(entregas[0].next_attempt_at).getTime()).toBeGreaterThan(Date.now());
+      expect(entregas.filter((d: { status: string }) => d.status === 'delivered')).toHaveLength(3);
+
+      expect((await app.inject({ method: 'GET', url: `/v1/webhooks/${webhookId}/deliveries`, headers: auth(outro) })).statusCode).toBe(404);
+      expect((await app.inject({ method: 'DELETE', url: `/v1/webhooks/${webhookId}`, headers: auth(outro) })).statusCode).toBe(404);
+      expect((await app.inject({ method: 'DELETE', url: `/v1/webhooks/${webhookId}`, headers: auth(k) })).statusCode).toBe(204);
+      expect((await app.inject({ method: 'POST', url: '/v1/webhooks', headers: auth(chaveA), payload: { url } })).statusCode).toBe(403);
+    } finally {
+      receptor.close();
+    }
+  });
+
+  it('em produção recusa URL http e rede privada', async () => {
+    const prod = await buildApp({ config: loadConfig({ DATABASE_URL: pg.getConnectionUri(), APP_ENV: 'production' }), db });
+    try {
+      const k = (await createClient(db, 'Produção', ['webhooks:manage'])).key;
+      const post = (url: string) => prod.inject({ method: 'POST', url: '/v1/webhooks', headers: auth(k), payload: { url } });
+      expect((await post('http://example.com/hook')).json().code).toBe('insecure_webhook_url');
+      expect((await post('https://127.0.0.1/hook')).json().code).toBe('webhook_url_not_allowed');
+      expect((await post('https://169.254.169.254/latest/meta-data')).json().code).toBe('webhook_url_not_allowed');
+    } finally {
+      await prod.close();
+    }
   });
 });

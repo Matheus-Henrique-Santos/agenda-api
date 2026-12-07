@@ -9,6 +9,7 @@ import { fitsSchedule, maxConcurrent } from '../availability.js';
 import { readIdempotencyKey, runIdempotent } from '../idempotency.js';
 import { ProblemError } from '../problem.js';
 import { loadSchedule, type ScheduledResource } from '../schedule.js';
+import { enqueueEvent } from '../webhooks.js';
 
 type Executor = Pick<pg.PoolClient, 'query'>;
 
@@ -201,7 +202,9 @@ export function bookingsRoutes({ db }: Deps): FastifyPluginAsync {
              VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
             [clientId, recurso.id, inicio.toJSDate(), fim.toJSDate(), external_ref ?? null, JSON.stringify(metadata ?? {})],
           );
-          return { status: 201, body: presentBooking(await bookingOf(tx, clientId, rows[0]!.id)) };
+          const reserva = presentBooking(await bookingOf(tx, clientId, rows[0]!.id));
+          await enqueueEvent(tx, clientId, 'booking.created', reserva);
+          return { status: 201, body: reserva };
         });
         if (!resultado.replayed) reply.header('location', `/v1/bookings/${resultado.body.id}`);
         return enviar(reply, resultado);
@@ -313,7 +316,9 @@ export function bookingsRoutes({ db }: Deps): FastifyPluginAsync {
               corpo.metadata === undefined ? null : JSON.stringify(corpo.metadata),
             ],
           );
-          return presentBooking(await bookingOf(tx, clientId, atual.id));
+          const reserva = presentBooking(await bookingOf(tx, clientId, atual.id));
+          if (mudouHorario) await enqueueEvent(tx, clientId, 'booking.moved', reserva);
+          return reserva;
         });
       },
     );
@@ -325,7 +330,9 @@ export function bookingsRoutes({ db }: Deps): FastifyPluginAsync {
         const atual = await bookingOf(tx, clientId, request.params.id, true);
         if (atual.status === 'cancelled') return presentBooking(atual);
         await tx.query("UPDATE bookings SET status = 'cancelled', cancelled_at = now(), updated_at = now() WHERE id = $1", [atual.id]);
-        return presentBooking(await bookingOf(tx, clientId, atual.id));
+        const reserva = presentBooking(await bookingOf(tx, clientId, atual.id));
+        await enqueueEvent(tx, clientId, 'booking.cancelled', reserva);
+        return reserva;
       });
     });
   };
