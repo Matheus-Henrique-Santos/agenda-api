@@ -28,7 +28,11 @@ function Stop-ComErro([string]$Mensagem) {
 function Invoke-Sondagem([scriptblock]$Bloco) {
     $ErrorActionPreference = 'Continue'
     $global:LASTEXITCODE = -1
-    $saida = & $Bloco 2>$null
+    try {
+        $saida = & $Bloco 2>$null
+    } catch {
+        return @{ Ok = $false; Saida = $null }
+    }
     return @{ Ok = ($LASTEXITCODE -eq 0); Saida = $saida }
 }
 
