@@ -3,7 +3,7 @@ import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import type { Deps } from '../app.js';
 import { authenticate, requireScope } from '../auth.js';
-import type { Db } from '../db.js';
+import type pg from 'pg';
 import { isUf, nationalHolidays, stateHolidays, UFS, type Holiday, type Uf } from '../holidays.js';
 import { ProblemError } from '../problem.js';
 import { isCalendarDate } from '../time.js';
@@ -23,7 +23,7 @@ interface ClientHolidayRow {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Feriados do cliente no ano; os recorrentes são projetados (29/02 só em ano bissexto). */
-export async function clientHolidays(db: Db, clientId: string, ano: number): Promise<ClientHoliday[]> {
+export async function clientHolidays(db: Pick<pg.PoolClient, 'query'>, clientId: string, ano: number): Promise<ClientHoliday[]> {
   const { rows } = await db.query<ClientHolidayRow>(
     `SELECT id, to_char(date, 'YYYY-MM-DD') AS date, name, recurring FROM client_holidays
      WHERE client_id = $1 AND (extract(year FROM date) = $2 OR (recurring AND extract(year FROM date) <= $2))`,
@@ -39,7 +39,7 @@ export async function clientHolidays(db: Db, clientId: string, ano: number): Pro
 }
 
 /** Todos os feriados do ano para um cliente: nacionais, facultativos, estaduais (se houver UF) e os do cliente. */
-export async function holidaysOf(db: Db, clientId: string, ano: number, uf: Uf | null): Promise<Holiday[]> {
+export async function holidaysOf(db: Pick<pg.PoolClient, 'query'>, clientId: string, ano: number, uf: Uf | null): Promise<Holiday[]> {
   const lista: Holiday[] = [...nationalHolidays(ano), ...(uf ? stateHolidays(ano, uf) : []), ...(await clientHolidays(db, clientId, ano))];
   return lista.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
 }

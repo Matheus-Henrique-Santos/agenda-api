@@ -332,3 +332,222 @@ describe('feriados e disponibilidade', () => {
     expect((await disponivel(key, id)).json().data).toEqual([]);
   });
 });
+
+describe('reservas', () => {
+  let chave: string;
+  let outro: string;
+  const reservar = (k: string, corpo: Record<string, unknown>, idempotencyKey?: string) =>
+    app.inject({
+      method: 'POST',
+      url: '/v1/bookings',
+      headers: auth(k, idempotencyKey ? { 'idempotency-key': idempotencyKey } : {}),
+      payload: corpo,
+    });
+  const em = (hora: string, dia = '2027-05-24') => `${dia}T${hora}:00-03:00`; // seg 24/05/2027
+
+  async function recurso(k: string, corpo: Record<string, unknown> = {}, expediente = true) {
+    const { id } = (await criarRecurso(k, { name: 'Box', ...corpo })).json();
+    if (expediente) {
+      const hours = [1, 2, 3, 4, 5].map((weekday) => ({ weekday, start: '08:00', end: '12:00' }));
+      await app.inject({ method: 'PUT', url: `/v1/resources/${id}/hours`, headers: auth(k), payload: { hours } });
+    }
+    return id as string;
+  }
+
+  beforeAll(async () => {
+    const escopos = ['resources:read', 'resources:write', 'bookings:read', 'bookings:write'] as const;
+    chave = (await createClient(db, 'Oficina', [...escopos])).key;
+    outro = (await createClient(db, 'Clínica', [...escopos])).key;
+  });
+
+  it('cria no fuso do recurso com Location; Idempotency-Key repete a mesma reserva; outro corpo → 422', async () => {
+    const id = await recurso(chave);
+    const corpo = {
+      resource_id: id,
+      starts_at: '2027-05-24T12:00:00Z', // 09:00 em SP
+      ends_at: em('10:00'),
+      external_ref: 'torque:workshop:1:bay:1',
+      metadata: { service_order_id: 42 },
+    };
+    const r = await reservar(chave, corpo, 'torque-1-booking-1');
+    expect(r.statusCode).toBe(201);
+    const reserva = r.json();
+    expect(reserva).toMatchObject({
+      resource_id: id,
+      starts_at: '2027-05-24T09:00:00-03:00',
+      ends_at: '2027-05-24T10:00:00-03:00',
+      status: 'confirmed',
+      external_ref: 'torque:workshop:1:bay:1',
+      metadata: { service_order_id: 42 },
+      cancelled_at: null,
+    });
+    expect(r.headers['location']).toBe(`/v1/bookings/${reserva.id}`);
+    expect((await app.inject({ method: 'GET', url: `/v1/bookings/${reserva.id}`, headers: auth(chave) })).json()).toEqual(reserva);
+
+    const repetida = await reservar(chave, corpo, 'torque-1-booking-1');
+    expect(repetida.statusCode).toBe(200);
+    expect(repetida.headers['idempotent-replayed']).toBe('true');
+    expect(repetida.json().id).toBe(reserva.id);
+    const reusada = await reservar(chave, { ...corpo, starts_at: em('10:00'), ends_at: em('11:00') }, 'torque-1-booking-1');
+    expect(reusada.statusCode).toBe(422);
+    expect(reusada.json().code).toBe('idempotency_key_reused');
+  });
+
+  it('fora do expediente, atravessando o fim, em feriado ou dia fechado → 422 outside_hours; período inválido → 422', async () => {
+    const id = await recurso(chave);
+    await app.inject({ method: 'POST', url: `/v1/resources/${id}/exceptions`, headers: auth(chave), payload: { date: '2027-05-25', closed: true } });
+    const casos = [
+      [em('07:00'), em('08:00')],
+      [em('11:30'), em('12:30')],
+      [em('09:00', '2027-05-25'), em('10:00', '2027-05-25')], // exceção: fechado
+      [em('09:00', '2027-05-27'), em('10:00', '2027-05-27')], // Corpus Christi é facultativo: abre
+      [em('09:00', '2027-05-29'), em('10:00', '2027-05-29')], // sábado
+    ];
+    const codigos = [];
+    for (const [starts_at, ends_at] of casos) codigos.push((await reservar(chave, { resource_id: id, starts_at, ends_at })).json().code ?? 'ok');
+    expect(codigos).toEqual(['outside_hours', 'outside_hours', 'outside_hours', 'ok', 'outside_hours']);
+    expect((await reservar(chave, { resource_id: id, starts_at: em('09:00', '2027-09-07'), ends_at: em('10:00', '2027-09-07') })).json().code).toBe('outside_hours');
+    expect((await reservar(chave, { resource_id: id, starts_at: em('10:00'), ends_at: em('09:00') })).json().code).toBe('invalid_range');
+    expect((await reservar(chave, { resource_id: id, starts_at: em('10:00'), ends_at: '2027-05-26T10:00:00-03:00' })).json().code).toBe('invalid_range');
+    expect((await reservar(chave, { resource_id: id, starts_at: '2027-05-24 09:00', ends_at: em('10:00') })).statusCode).toBe(400);
+  });
+
+  it('recurso sem expediente (como o Torque cria) aceita qualquer horário; desativado → 422', async () => {
+    const id = await recurso(chave, { external_ref: 'torque:workshop:9:bay:1' }, false);
+    const r = await reservar(chave, { resource_id: id, starts_at: em('19:00', '2027-09-07'), ends_at: em('20:00', '2027-09-07') });
+    expect(r.statusCode).toBe(201);
+    await app.inject({ method: 'DELETE', url: `/v1/resources/${id}`, headers: auth(chave) });
+    expect((await reservar(chave, { resource_id: id, starts_at: em('09:00'), ends_at: em('10:00') })).json().code).toBe('resource_inactive');
+  });
+
+  it('20 reservas simultâneas no mesmo horário: capacity 1 → 1 ok e 19 409; capacity 2 → exatamente 2', async () => {
+    for (const capacity of [1, 2]) {
+      const id = await recurso(chave, { capacity });
+      const respostas = await Promise.all(
+        Array.from({ length: 20 }, () => reservar(chave, { resource_id: id, starts_at: em('09:00'), ends_at: em('10:00') })),
+      );
+      const status = respostas.map((r) => r.statusCode);
+      expect(status.filter((s) => s === 201)).toHaveLength(capacity);
+      expect(status.filter((s) => s === 409)).toHaveLength(20 - capacity);
+      expect(respostas.find((r) => r.statusCode === 409)!.json()).toMatchObject({ code: 'slot_unavailable', resource_id: id, error: { code: 'slot_unavailable' } });
+      const { rows } = await db.query("SELECT count(*)::int AS n FROM bookings WHERE resource_id = $1 AND status = 'confirmed'", [id]);
+      expect(rows[0].n).toBe(capacity);
+    }
+  });
+
+  it('capacity 2: 09–10 e 10–11 não lotam 09–11 (encostar não é sobrepor)', async () => {
+    const id = await recurso(chave, { capacity: 2 });
+    expect((await reservar(chave, { resource_id: id, starts_at: em('09:00'), ends_at: em('10:00') })).statusCode).toBe(201);
+    expect((await reservar(chave, { resource_id: id, starts_at: em('10:00'), ends_at: em('11:00') })).statusCode).toBe(201);
+    expect((await reservar(chave, { resource_id: id, starts_at: em('09:00'), ends_at: em('11:00') })).statusCode).toBe(201);
+    expect((await reservar(chave, { resource_id: id, starts_at: em('09:30'), ends_at: em('10:30') })).statusCode).toBe(409);
+  });
+
+  it('10 pedidos simultâneos com a mesma Idempotency-Key criam uma reserva só', async () => {
+    const id = await recurso(chave);
+    const corpo = { resource_id: id, starts_at: em('08:00'), ends_at: em('09:00') };
+    const respostas = await Promise.all(Array.from({ length: 10 }, () => reservar(chave, corpo, 'mesma-chave-concorrente')));
+    expect(new Set(respostas.map((r) => r.json().id)).size).toBe(1);
+    expect(respostas.filter((r) => r.statusCode === 201)).toHaveLength(1);
+    const { rows } = await db.query('SELECT count(*)::int AS n FROM bookings WHERE resource_id = $1', [id]);
+    expect(rows[0].n).toBe(1);
+  });
+
+  it('mover: para horário ocupado → 409 sem perder a original; para livre ou outro recurso → 200; cancelada não move', async () => {
+    const [box1, box2] = [await recurso(chave), await recurso(chave)];
+    const a = (await reservar(chave, { resource_id: box1, starts_at: em('08:00'), ends_at: em('09:00') })).json();
+    const b = (await reservar(chave, { resource_id: box1, starts_at: em('10:00'), ends_at: em('11:00') })).json();
+    const mover = (id: string, corpo: Record<string, unknown>, k = chave) =>
+      app.inject({ method: 'PATCH', url: `/v1/bookings/${id}`, headers: auth(k), payload: corpo });
+
+    const conflito = await mover(a.id, { starts_at: em('10:30'), ends_at: em('11:30') });
+    expect(conflito.statusCode).toBe(409);
+    expect((await app.inject({ method: 'GET', url: `/v1/bookings/${a.id}`, headers: auth(chave) })).json()).toEqual(a);
+
+    // Estender sobre o próprio horário não conflita com ela mesma; external_ref null limpa.
+    const estendida = await mover(a.id, { ends_at: em('09:30'), external_ref: 'x' });
+    expect(estendida.statusCode).toBe(200);
+    expect(estendida.json()).toMatchObject({ starts_at: em('08:00'), ends_at: em('09:30'), external_ref: 'x' });
+    expect((await mover(a.id, { external_ref: null })).json().external_ref).toBeNull();
+    expect((await mover(a.id, { starts_at: em('11:00'), ends_at: em('12:30') })).json().code).toBe('outside_hours');
+
+    const trocou = await mover(b.id, { resource_id: box2, starts_at: em('08:00'), ends_at: em('09:00') });
+    expect(trocou.statusCode).toBe(200);
+    expect(trocou.json()).toMatchObject({ resource_id: box2, starts_at: em('08:00') });
+    // O horário que b ocupava no box1 ficou livre.
+    expect((await reservar(chave, { resource_id: box1, starts_at: em('10:00'), ends_at: em('11:00') })).statusCode).toBe(201);
+
+    expect((await mover(a.id, {})).statusCode).toBe(400);
+    await app.inject({ method: 'POST', url: `/v1/bookings/${a.id}/cancel`, headers: auth(chave) });
+    expect((await mover(a.id, { starts_at: em('08:00'), ends_at: em('08:30') })).json().code).toBe('booking_cancelled');
+  });
+
+  it('cancelar é idempotente (200 nas duas vezes, até com corpo JSON vazio) e libera a vaga na disponibilidade', async () => {
+    const id = await recurso(chave);
+    const reserva = (await reservar(chave, { resource_id: id, starts_at: em('08:00'), ends_at: em('09:00') })).json();
+    const livres = async () =>
+      (
+        await app.inject({
+          method: 'GET',
+          url: `/v1/availability?resource=${id}&from=${encodeURIComponent(em('08:00'))}&to=${encodeURIComponent(em('12:00'))}&duration=60`,
+          headers: auth(chave),
+        })
+      ).json().data.map((s: { starts_at: string }) => s.starts_at.slice(11, 16));
+    expect(await livres()).not.toContain('08:00');
+    expect(await livres()).not.toContain('08:45');
+    expect(await livres()).toContain('09:00');
+
+    const cancelar = () =>
+      app.inject({ method: 'POST', url: `/v1/bookings/${reserva.id}/cancel`, headers: auth(chave, { 'content-type': 'application/json' }), payload: '' });
+    const primeira = await cancelar();
+    expect(primeira.statusCode).toBe(200);
+    expect(primeira.json()).toMatchObject({ id: reserva.id, status: 'cancelled' });
+    expect(primeira.json().cancelled_at).not.toBeNull();
+    const segunda = await cancelar();
+    expect(segunda.statusCode).toBe(200);
+    expect(segunda.json()).toEqual(primeira.json());
+    expect(await livres()).toContain('08:00');
+  });
+
+  it('lista por recurso, período, external_ref e status com cursor sem repetir', async () => {
+    const id = await recurso(chave);
+    const horas = ['08:00', '09:00', '10:00', '11:00'];
+    const criadas = [];
+    for (const [i, h] of horas.entries()) {
+      const fim = `${String(Number(h.slice(0, 2)) + 1).padStart(2, '0')}:00`;
+      criadas.push((await reservar(chave, { resource_id: id, starts_at: em(h), ends_at: em(fim), external_ref: `zenfisio:appointment:${i}` })).json());
+    }
+    await app.inject({ method: 'POST', url: `/v1/bookings/${criadas[3].id}/cancel`, headers: auth(chave) });
+    const listar = async (query: string) => (await app.inject({ method: 'GET', url: `/v1/bookings?resource=${id}&${query}`, headers: auth(chave) })).json();
+
+    const p1 = await listar('limit=2');
+    expect(p1.data.map((b: { id: string }) => b.id)).toEqual([criadas[0].id, criadas[1].id]);
+    const p2 = await listar(`limit=2&cursor=${p1.next_cursor}`);
+    expect(p2.data.map((b: { id: string }) => b.id)).toEqual([criadas[2].id, criadas[3].id]);
+    expect(p2.next_cursor).toBeNull();
+    expect((await listar('status=confirmed')).data).toHaveLength(3);
+    expect((await listar(`from=${encodeURIComponent(em('09:30'))}&to=${encodeURIComponent(em('10:30'))}`)).data.map((b: { id: string }) => b.id)).toEqual([
+      criadas[1].id,
+      criadas[2].id,
+    ]);
+    expect((await listar('external_ref=zenfisio:appointment:2')).data.map((b: { id: string }) => b.id)).toEqual([criadas[2].id]);
+    expect((await app.inject({ method: 'GET', url: '/v1/bookings?cursor=lixo', headers: auth(chave) })).json().code).toBe('invalid_cursor');
+  });
+
+  it('isolamento: reserva e recurso de outro cliente → 404; escopo de reservas é exigido', async () => {
+    const id = await recurso(chave);
+    const reserva = (await reservar(chave, { resource_id: id, starts_at: em('08:00'), ends_at: em('09:00') })).json();
+    expect((await app.inject({ method: 'GET', url: `/v1/bookings/${reserva.id}`, headers: auth(outro) })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'PATCH', url: `/v1/bookings/${reserva.id}`, headers: auth(outro), payload: { ends_at: em('10:00') } })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'POST', url: `/v1/bookings/${reserva.id}/cancel`, headers: auth(outro) })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'GET', url: '/v1/bookings/nao-e-uuid', headers: auth(chave) })).statusCode).toBe(404);
+    const alheio = await reservar(outro, { resource_id: id, starts_at: em('10:00'), ends_at: em('11:00') });
+    expect(alheio.json().code).toBe('resource_not_found');
+    expect((await app.inject({ method: 'GET', url: `/v1/bookings?resource=${id}`, headers: auth(outro) })).json().data).toEqual([]);
+    expect((await app.inject({ method: 'GET', url: `/v1/bookings/${reserva.id}`, headers: auth(chave) })).json().status).toBe('confirmed');
+
+    const r = await reservar(chaveA, { resource_id: id, starts_at: em('10:00'), ends_at: em('11:00') });
+    expect(r.statusCode).toBe(403);
+    expect(r.json().requiredScope).toBe('bookings:write');
+  });
+});

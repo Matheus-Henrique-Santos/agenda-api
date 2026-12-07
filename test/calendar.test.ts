@@ -1,6 +1,6 @@
 import { DateTime } from 'luxon';
 import { describe, expect, it } from 'vitest';
-import { availableSlots, type Schedule } from '../src/availability.js';
+import { availableSlots, fitsSchedule, maxConcurrent, type Schedule } from '../src/availability.js';
 import { easterSunday, isUf, nationalHolidays, stateHolidays, UFS } from '../src/holidays.js';
 import { parseClock, type Interval } from '../src/time.js';
 
@@ -99,5 +99,42 @@ describe('disponibilidade', () => {
   it('expediente até 24:00 e intervalo que começa fora da grade', () => {
     const noite = agenda({ weekly: new Map([[1, [t('22:10', '24:00')]]]) });
     expect(inicios(availableSlots(noite, sp('2026-12-07T00:00'), sp('2026-12-09T00:00'), 60))).toEqual(['22:15', '22:30', '22:45', '23:00']);
+  });
+});
+
+describe('reservas: capacidade e expediente', () => {
+  const faixa = (a: string, b: string) => ({ start: sp(`2026-12-07T${a}`), end: sp(`2026-12-07T${b}`) });
+
+  it('maxConcurrent conta ocupações simultâneas, não todas as que tocam o período', () => {
+    const [inicio, fim] = [sp('2026-12-07T09:00'), sp('2026-12-07T11:00')];
+    expect(maxConcurrent([], inicio, fim)).toBe(0);
+    expect(maxConcurrent([faixa('09:00', '10:00'), faixa('10:00', '11:00')], inicio, fim)).toBe(1);
+    expect(maxConcurrent([faixa('09:00', '10:30'), faixa('10:00', '11:00')], inicio, fim)).toBe(2);
+    expect(maxConcurrent([faixa('08:00', '09:00'), faixa('11:00', '12:00')], inicio, fim)).toBe(0);
+    expect(maxConcurrent([faixa('08:00', '12:00'), faixa('08:00', '12:00'), faixa('10:00', '10:15')], inicio, fim)).toBe(3);
+  });
+
+  it('fitsSchedule: cabe inteira num intervalo do dia; atravessar o almoço ou a meia-noite não', () => {
+    const a = agenda();
+    expect(fitsSchedule(a, sp('2026-12-07T08:00'), sp('2026-12-07T12:00'))).toBe(true);
+    expect(fitsSchedule(a, sp('2026-12-07T11:30'), sp('2026-12-07T13:30'))).toBe(false);
+    expect(fitsSchedule(a, sp('2026-12-07T07:45'), sp('2026-12-07T08:30'))).toBe(false);
+    expect(fitsSchedule(a, sp('2026-12-08T09:00'), sp('2026-12-08T10:00'))).toBe(false); // terça sem expediente
+    expect(fitsSchedule(agenda({ closedDates: new Set(['2026-12-07']) }), sp('2026-12-07T09:00'), sp('2026-12-07T10:00'))).toBe(false);
+    const noite = agenda({ weekly: new Map([[1, [t('22:00', '24:00')]]]) });
+    expect(fitsSchedule(noite, sp('2026-12-07T23:00'), sp('2026-12-08T00:00'))).toBe(true);
+    expect(fitsSchedule(noite, sp('2026-12-07T23:00'), sp('2026-12-08T00:30'))).toBe(false);
+    // Instante em outro fuso é convertido para o do recurso: 11:00 UTC = 08:00 em SP.
+    expect(fitsSchedule(a, DateTime.fromISO('2026-12-07T11:00:00Z'), DateTime.fromISO('2026-12-07T12:00:00Z'))).toBe(true);
+  });
+
+  it('recurso sem expediente aceita qualquer horário (feriado não fecha); exceção na data ainda vale', () => {
+    const livre = agenda({ weekly: new Map(), closedDates: new Set(['2026-12-07']) });
+    expect(fitsSchedule(livre, sp('2026-12-07T03:00'), sp('2026-12-07T04:00'))).toBe(true);
+    expect(fitsSchedule(livre, sp('2026-12-07T23:00'), sp('2026-12-08T01:00'))).toBe(true);
+    expect(inicios(availableSlots(livre, sp('2026-12-07T00:00'), sp('2026-12-08T00:00'), 60)).slice(0, 2)).toEqual(['00:00', '00:15']);
+    const comExcecao = agenda({ weekly: new Map(), exceptions: new Map([['2026-12-07', [t('09:00', '10:00')]]]) });
+    expect(fitsSchedule(comExcecao, sp('2026-12-07T09:00'), sp('2026-12-07T10:00'))).toBe(true);
+    expect(fitsSchedule(comExcecao, sp('2026-12-07T10:00'), sp('2026-12-07T11:00'))).toBe(false);
   });
 });

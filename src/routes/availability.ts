@@ -5,10 +5,8 @@ import { z } from 'zod';
 import type { Deps } from '../app.js';
 import { authenticate, requireScope } from '../auth.js';
 import { availableSlots } from '../availability.js';
-import { isUf } from '../holidays.js';
 import { ProblemError } from '../problem.js';
-import type { Interval } from '../time.js';
-import { holidaysOf } from './holidays.js';
+import { loadSchedule } from '../schedule.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const MAX_RANGE_DAYS = 62;
@@ -62,45 +60,8 @@ export function availabilityRoutes({ db }: Deps): FastifyPluginAsync {
         if (!recurso) throw new ProblemError(404, 'resource_not_found', 'Recurso não encontrado.');
         if (!recurso.active) return { data: [] };
 
-        const zona = recurso.timezone;
-        const inicioLocal = from.setZone(zona);
-        const fimLocal = to.setZone(zona);
-        const [horas, excecoes] = await Promise.all([
-          db.query<{ weekday: number; start_minute: number; end_minute: number }>(
-            'SELECT weekday, start_minute, end_minute FROM resource_hours WHERE resource_id = $1 ORDER BY weekday, start_minute',
-            [recurso.id],
-          ),
-          db.query<{ date: string; intervals: Interval[] }>(
-            `SELECT to_char(date, 'YYYY-MM-DD') AS date, intervals FROM resource_exceptions
-             WHERE resource_id = $1 AND date BETWEEN $2 AND $3`,
-            [recurso.id, inicioLocal.toISODate(), fimLocal.toISODate()],
-          ),
-        ]);
-        const semanal = new Map<number, Interval[]>();
-        for (const h of horas.rows) semanal.set(h.weekday, [...(semanal.get(h.weekday) ?? []), { start: h.start_minute, end: h.end_minute }]);
-
-        const fechados = new Set<string>();
-        for (let ano = inicioLocal.year; ano <= fimLocal.year; ano++) {
-          const uf = recurso.uf && isUf(recurso.uf) ? recurso.uf : null;
-          for (const f of await holidaysOf(db, request.client.id, ano, uf)) {
-            if (f.type !== 'optional' || recurso.closed_on_optional_holidays) fechados.add(f.date);
-          }
-        }
-
-        const data = availableSlots(
-          {
-            timezone: zona,
-            slotMinutes: recurso.slot_minutes,
-            capacity: recurso.capacity,
-            weekly: semanal,
-            exceptions: new Map(excecoes.rows.map((e) => [e.date, e.intervals])),
-            closedDates: fechados,
-            busy: [],
-          },
-          from,
-          to,
-          duration,
-        );
+        const agenda = await loadSchedule(db, request.client.id, recurso, from, to);
+        const data = availableSlots(agenda, from, to, duration);
         return { data };
       },
     );

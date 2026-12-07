@@ -108,6 +108,29 @@ jobs:
             -d '{"hours":[{"weekday":4,"start":"09:00","end":"11:00"},{"weekday":5,"start":"09:00","end":"11:00"}]}' > /dev/null
           curl -fsS "localhost:8110/v1/availability?resource=$id&duration=60&from=2026-11-19T00:00:00-03:00&to=2026-11-21T00:00:00-03:00" -H "$H" | tee a.json
           jq -e '[.data[].starts_at] == ["2026-11-19T09:00:00-03:00","2026-11-19T09:15:00-03:00","2026-11-19T09:30:00-03:00","2026-11-19T09:45:00-03:00","2026-11-19T10:00:00-03:00"]' a.json
+      - name: Reservas (contrato do Torque e do ZenFisio) — conflito, mover e cancelar
+        run: |
+          set -euo pipefail
+          H='Authorization: Bearer ag_dev_matheus_123'
+          J='content-type: application/json'
+          box=$(curl -fsS localhost:8110/v1/resources -H "$H" -H "$J" -d '{"name":"Box reservas"}' | jq -r .id)
+          curl -fsS -X PUT "localhost:8110/v1/resources/$box/hours" -H "$H" -H "$J" -d '{"hours":[{"weekday":1,"start":"08:00","end":"12:00"}]}' > /dev/null
+          corpo="{\"resource_id\":\"$box\",\"starts_at\":\"2027-05-24T09:00:00-03:00\",\"ends_at\":\"2027-05-24T10:00:00-03:00\",\"external_ref\":\"torque:workshop:1:bay:1\",\"metadata\":{\"service_order_id\":7}}"
+          test "$(curl -s -o b1.json -w '%{http_code}' localhost:8110/v1/bookings -H "$H" -H "$J" -H 'Idempotency-Key: torque-1-booking-7' -d "$corpo")" = 201
+          test "$(curl -s -o b2.json -w '%{http_code}' localhost:8110/v1/bookings -H "$H" -H "$J" -H 'Idempotency-Key: torque-1-booking-7' -d "$corpo")" = 200
+          test "$(jq -r .id b1.json)" = "$(jq -r .id b2.json)"
+          reserva=$(jq -r .id b1.json)
+          test "$(curl -s -o err.json -w '%{http_code}' localhost:8110/v1/bookings -H "$H" -H "$J" -d "$corpo")" = 409
+          jq -e '.code == "slot_unavailable" and .error.code == "slot_unavailable"' err.json
+          livres() { curl -fsS "localhost:8110/v1/availability?resource=$box&duration=60&from=2027-05-24T08:00:00-03:00&to=2027-05-24T12:00:00-03:00" -H "$H" | jq -c '[.data[].starts_at[11:16]]'; }
+          test "$(livres)" = '["08:00","10:00","10:15","10:30","10:45","11:00"]'
+          curl -fsS -X PATCH "localhost:8110/v1/bookings/$reserva" -H "$H" -H "$J" \
+            -d "{\"resource_id\":\"$box\",\"starts_at\":\"2027-05-24T11:00:00-03:00\",\"ends_at\":\"2027-05-24T12:00:00-03:00\"}" | jq -e '.starts_at == "2027-05-24T11:00:00-03:00"'
+          # Cancelar sem corpo (ZenFisio) e com corpo JSON vazio: 200 nas duas vezes.
+          curl -fsS -X POST "localhost:8110/v1/bookings/$reserva/cancel" -H "$H" | jq -e '.status == "cancelled"'
+          curl -fsS -X POST "localhost:8110/v1/bookings/$reserva/cancel" -H "$H" -H "$J" | jq -e '.status == "cancelled"'
+          curl -fsS "localhost:8110/v1/bookings?external_ref=torque:workshop:1:bay:1&status=cancelled" -H "$H" | jq -e --arg id "$reserva" '.data[0].id == $id'
+          test "$(livres | jq length)" = 13
       - name: Reinício mantém o seed idempotente
         run: |
           docker compose restart api
