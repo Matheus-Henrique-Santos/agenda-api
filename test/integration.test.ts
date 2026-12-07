@@ -9,6 +9,7 @@ import { loadConfig } from '../src/config.js';
 import { createPool, migrate, type Db } from '../src/db.js';
 import { DEV_KEY } from '../src/keys.js';
 import { deliverDue, sign } from '../src/webhooks.js';
+import { emitDueReminders } from '../src/reminders.js';
 
 let pg: StartedPostgreSqlContainer;
 let db: Db;
@@ -654,5 +655,55 @@ describe('webhooks de reservas', () => {
     } finally {
       await prod.close();
     }
+  });
+});
+
+describe('lembretes', () => {
+  it('booking.reminder 1x por reserva na antecedência do recurso; mover reagenda; cancelada não lembra', async () => {
+    const k = (await createClient(db, 'Lembretes', ['resources:read', 'resources:write', 'bookings:write', 'webhooks:manage'])).key;
+    const hook = await app.inject({ method: 'POST', url: '/v1/webhooks', headers: auth(k), payload: { url: 'http://127.0.0.1:9/x', events: ['booking.reminder'] } });
+    const webhookId = hook.json().id as string;
+    const recurso = await criarRecurso(k, { name: 'Box lembrete', capacity: 5, reminder_offsets: [60, 60, 1440] });
+    expect(recurso.json().reminder_offsets).toEqual([1440, 60]);
+    const id = recurso.json().id as string;
+    const daqui = (min: number) => new Date(Date.now() + min * 60_000).toISOString();
+    const reservar = (inicio: number) =>
+      app.inject({ method: 'POST', url: '/v1/bookings', headers: auth(k), payload: { resource_id: id, starts_at: daqui(inicio), ends_at: daqui(inicio + 30) } });
+    const lembretes = async () =>
+      (
+        await db.query<{ payload: { data: { id: string; reminder_offset_minutes: number; starts_at: string } } }>(
+          "SELECT payload FROM webhook_deliveries WHERE webhook_id = $1 AND event = 'booking.reminder' ORDER BY created_at",
+          [webhookId],
+        )
+      ).rows.map((r) => r.payload.data);
+
+    const em30 = (await reservar(30)).json(); // dentro de 60 min e de 24 h: os dois lembretes vencidos
+    const em3h = (await reservar(180)).json(); // só o de 24 h
+    const cancelada = (await reservar(20)).json();
+    await app.inject({ method: 'POST', url: `/v1/bookings/${cancelada.id}/cancel`, headers: auth(k) });
+
+    await emitDueReminders(db);
+    await emitDueReminders(db); // de novo: nada repete
+    const primeira = await lembretes();
+    expect(primeira.map((l) => `${l.id === em30.id ? 'em30' : l.id === em3h.id ? 'em3h' : 'outra'}:${l.reminder_offset_minutes}`).sort()).toEqual([
+      'em30:1440',
+      'em30:60',
+      'em3h:1440',
+    ]);
+
+    // Mover a de 3 h para daqui a 45 min: novo horário → lembrete de 60 min (e de 24 h) para ele.
+    const movida0 = await app.inject({ method: 'PATCH', url: `/v1/bookings/${em3h.id}`, headers: auth(k), payload: { starts_at: daqui(45), ends_at: daqui(75) } });
+    expect(movida0.statusCode).toBe(200);
+    expect(await emitDueReminders(db)).toBe(2);
+    const movida = (await lembretes()).filter((l) => l.id === em3h.id);
+    expect(movida.map((l) => l.reminder_offset_minutes).sort()).toEqual([1440, 1440, 60].sort());
+    expect(new Set(movida.map((l) => l.starts_at)).size).toBe(2);
+    expect(await emitDueReminders(db)).toBe(0);
+
+    // Recurso sem lembrete.
+    const mudo = (await criarRecurso(k, { name: 'Sem lembrete', reminder_offsets: [] })).json();
+    await app.inject({ method: 'POST', url: '/v1/bookings', headers: auth(k), payload: { resource_id: mudo.id, starts_at: daqui(10), ends_at: daqui(20) } });
+    expect(await emitDueReminders(db)).toBe(0);
+    expect((await criarRecurso(k, { name: 'Ruim', reminder_offsets: [1] })).statusCode).toBe(400);
   });
 });

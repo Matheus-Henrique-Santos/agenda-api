@@ -18,6 +18,7 @@ interface ResourceRow {
   uf: string | null;
   slot_minutes: number;
   closed_on_optional_holidays: boolean;
+  reminder_offsets: number[];
   active: boolean;
   created_at: Date;
   updated_at: Date;
@@ -34,7 +35,8 @@ interface ExceptionRow {
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const COLUNAS = 'id, name, external_ref, capacity, timezone, uf, slot_minutes, closed_on_optional_holidays, active, created_at, updated_at';
+const COLUNAS =
+  'id, name, external_ref, capacity, timezone, uf, slot_minutes, closed_on_optional_holidays, reminder_offsets, active, created_at, updated_at';
 
 export const presentResource = (r: ResourceRow) => ({
   id: r.id,
@@ -45,6 +47,7 @@ export const presentResource = (r: ResourceRow) => ({
   uf: r.uf,
   slot_minutes: r.slot_minutes,
   closed_on_optional_holidays: r.closed_on_optional_holidays,
+  reminder_offsets: r.reminder_offsets,
   active: r.active,
   created_at: r.created_at.toISOString(),
   updated_at: r.updated_at.toISOString(),
@@ -70,6 +73,11 @@ const uf = z.string().toUpperCase().refine(isUf, `UF inválida (use ${UFS.join('
 const grade = z.number().int().min(5).max(240);
 const hora = z.string().refine((t) => parseClock(t) !== null, 'use HH:MM entre 00:00 e 24:00');
 const data = z.string().refine(isCalendarDate, 'use uma data válida AAAA-MM-DD');
+// Antecedências do lembrete em minutos (5 min a 30 dias), sem repetir; [] desliga.
+const lembretes = z
+  .array(z.number().int().min(5).max(43_200))
+  .max(5)
+  .transform((l) => [...new Set(l)].sort((a, b) => b - a));
 const intervalo = z.object({ start: hora, end: hora }).strict();
 
 const toInterval = (i: { start: string; end: string }): Interval => ({ start: parseClock(i.start)!, end: parseClock(i.end)! });
@@ -154,19 +162,20 @@ export function resourcesRoutes({ db }: Deps): FastifyPluginAsync {
               uf: uf.nullish(),
               slot_minutes: grade.default(15),
               closed_on_optional_holidays: z.boolean().default(false),
+              reminder_offsets: lembretes.default([1440]),
             })
             .strict(),
         },
       },
       async (request, reply) => {
         const chave = readIdempotencyKey(request.headers['idempotency-key']);
-        const { name, external_ref, capacity, timezone, slot_minutes, closed_on_optional_holidays } = request.body;
+        const { name, external_ref, capacity, timezone, slot_minutes, closed_on_optional_holidays, reminder_offsets } = request.body;
         try {
           const resultado = await runIdempotent(db, request.client.id, chave, 'POST /v1/resources', request.body, async (tx) => {
             const { rows } = await tx.query<ResourceRow>(
-              `INSERT INTO resources (client_id, name, external_ref, capacity, timezone, uf, slot_minutes, closed_on_optional_holidays)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING ${COLUNAS}`,
-              [request.client.id, name, external_ref ?? null, capacity, timezone, request.body.uf ?? null, slot_minutes, closed_on_optional_holidays],
+              `INSERT INTO resources (client_id, name, external_ref, capacity, timezone, uf, slot_minutes, closed_on_optional_holidays, reminder_offsets)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING ${COLUNAS}`,
+              [request.client.id, name, external_ref ?? null, capacity, timezone, request.body.uf ?? null, slot_minutes, closed_on_optional_holidays, reminder_offsets],
             );
             return { status: 201, body: presentResource(rows[0]!) };
           });
@@ -231,6 +240,7 @@ export function resourcesRoutes({ db }: Deps): FastifyPluginAsync {
               uf: uf.nullable().optional(),
               slot_minutes: grade.optional(),
               closed_on_optional_holidays: z.boolean().optional(),
+              reminder_offsets: lembretes.optional(),
               active: z.boolean().optional(),
             })
             .strict()
@@ -243,7 +253,7 @@ export function resourcesRoutes({ db }: Deps): FastifyPluginAsync {
         try {
           const { rows } = await db.query<ResourceRow>(
             `UPDATE resources SET name = $3, external_ref = $4, capacity = $5, timezone = $6, active = $7,
-                    uf = $8, slot_minutes = $9, closed_on_optional_holidays = $10, updated_at = now()
+                    uf = $8, slot_minutes = $9, closed_on_optional_holidays = $10, reminder_offsets = $11, updated_at = now()
              WHERE id = $1 AND client_id = $2 RETURNING ${COLUNAS}`,
             [
               atual.id,
@@ -256,6 +266,7 @@ export function resourcesRoutes({ db }: Deps): FastifyPluginAsync {
               b.uf === undefined ? atual.uf : b.uf,
               b.slot_minutes ?? atual.slot_minutes,
               b.closed_on_optional_holidays ?? atual.closed_on_optional_holidays,
+              b.reminder_offsets ?? atual.reminder_offsets,
             ],
           );
           return presentResource(rows[0]!);

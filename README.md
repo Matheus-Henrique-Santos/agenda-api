@@ -74,7 +74,7 @@ Autenticação: `Authorization: Bearer ag_…`. JSON em snake_case. Escopos: `re
 |---|---|---|
 | `GET` | `/health` | Saúde (PostgreSQL), sem chave |
 | `GET` | `/v1/me` | Cliente da chave e escopos |
-| `POST` | `/v1/resources` | Cria recurso `{name, external_ref?, capacity?=1, timezone?=America/Sao_Paulo, uf?, slot_minutes?=15, closed_on_optional_holidays?=false}` → **201** `{id, …}` |
+| `POST` | `/v1/resources` | Cria recurso `{name, external_ref?, capacity?=1, timezone?=America/Sao_Paulo, uf?, slot_minutes?=15, closed_on_optional_holidays?=false, reminder_offsets?=[1440]}` → **201** `{id, …}` |
 | `GET` | `/v1/resources` | Lista paginada (`?external_ref=`, `?active=`, `?limit=1..100`, `?cursor=`) → `{data, next_cursor}` |
 | `GET` / `PATCH` | `/v1/resources/{id}` | Lê / altera só os campos enviados |
 | `DELETE` | `/v1/resources/{id}` | Desativa (não apaga) → 204 |
@@ -111,7 +111,7 @@ Autenticação: `Authorization: Bearer ag_…`. JSON em snake_case. Escopos: `re
 
 ### Webhooks
 
-Eventos: `booking.created`, `booking.moved` (mudou horário ou recurso), `booking.cancelled` (só na primeira vez) e `booking.reminder` (fase seguinte). O evento é gravado **na mesma transação** da reserva: pedido recusado (409/422) não gera evento.
+Eventos: `booking.created`, `booking.moved` (mudou horário ou recurso), `booking.cancelled` (só na primeira vez) e `booking.reminder`. O evento é gravado **na mesma transação** da reserva: pedido recusado (409/422) não gera evento.
 
 ```http
 POST /agenda HTTP/1.1
@@ -125,6 +125,7 @@ X-Agenda-Signature: t=1795528800,v1=3a9f…
 
 - **Assinatura**: `v1 = HMAC-SHA256(secret, "<t>.<corpo cru>")` em hex; recuse `t` com mais de 5 minutos de diferença. É o formato que o `WebhookSignature` do Torque já confere.
 - **Entrega**: resposta 2xx confirma; qualquer outra coisa (ou rede) tenta de novo em 30 s, 1 min, 2 min… (dobra, teto 6 h), até 8 tentativas → `failed`. Entregas saem em paralelo: ordene pelo `created_at` do evento e deduplique pelo `id`.
+- **Lembretes**: cada recurso tem `reminder_offsets` (minutos antes do início, padrão `[1440]` = 24 h; até 5 valores de 5 min a 30 dias; `[]` desliga). Quando a reserva confirmada entra na antecedência, sai **um** `booking.reminder` com `data.reminder_offset_minutes`. Mover a reserva gera o lembrete do novo horário; cancelada não lembra. A busca roda a cada `REMINDERS_POLL_MS` (padrão 30 s) e a chave (reserva, antecedência, horário) impede repetição mesmo com várias instâncias.
 - **Anti-SSRF**: em produção a URL precisa ser `https` e resolver só para IPs públicos; o IP conferido é o mesmo usado na conexão (sem DNS rebinding). Fora de produção, receptor local é aceito (`WEBHOOKS_ALLOW_PRIVATE`).
 
 **Idempotency-Key** (1–200 caracteres ASCII visíveis, por cliente): o mesmo pedido com a mesma chave devolve **200** com o mesmo corpo e o cabeçalho `Idempotent-Replayed: true`; a mesma chave com outro corpo → **422** `idempotency_key_reused`. Se a operação falhar, a chave fica livre para nova tentativa.
@@ -171,7 +172,7 @@ O CI roda tipos, testes, auditoria, ShellCheck/PSScriptAnalyzer/Pester dos scrip
 - [x] B — feriados nacionais/estaduais/do cliente (Páscoa, Carnaval, Corpus Christi) e disponibilidade
 - [x] C — reservas com capacidade e sem sobreposição sob concorrência (mover, cancelar, listar)
 - [x] D1 — webhooks assinados (HMAC) das reservas, com reentrega e anti-SSRF
-- [ ] D2 — lembretes (`booking.reminder`)
+- [x] D2 — lembretes (`booking.reminder`) por antecedência do recurso
 - [ ] E — OpenAPI 3.1 + Swagger UI, SDK TypeScript e pacote Laravel
 
 ## Licença
