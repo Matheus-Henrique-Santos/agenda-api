@@ -204,6 +204,11 @@ jobs:
                   print(json.dumps({"sig": self.headers.get("X-Agenda-Signature"), "body": base64.b64encode(corpo).decode()}), flush=True)
                   self.send_response(204); self.end_headers()
           http.server.HTTPServer(("0.0.0.0", 8080), H).serve_forever()'
+          # Só cria a reserva com o receptor escutando: senão a 1ª entrega falha e o teste de attempts == 1 oscila.
+          for _ in $(seq 1 40); do
+            docker exec receptor python -c 'import socket; socket.create_connection(("127.0.0.1", 8080), 1)' 2>/dev/null && break
+            sleep 0.25
+          done
           wh=$(curl -fsS localhost:8110/v1/webhooks -H "$H" -H "$J" -d '{"url":"http://receptor:8080/agenda","events":["booking.created"]}' | tee wh.json | jq -r .id)
           segredo=$(jq -r .secret wh.json)
           sala=$(curl -fsS localhost:8110/v1/resources -H "$H" -H "$J" -d '{"name":"Sala e2e","external_ref":"e2e:sala:1"}' | jq -r .id)
