@@ -246,3 +246,89 @@ describe('expediente e exceções', () => {
     expect((await app.inject({ method: 'DELETE', url: `${url}/${doOutro.id}`, headers: auth(chaveA) })).statusCode).toBe(404);
   });
 });
+
+describe('feriados e disponibilidade', () => {
+  const semana = { from: '2026-11-16T00:00:00-03:00', to: '2026-11-23T00:00:00-03:00' }; // seg 16 a dom 22/11/2026
+  const disponivel = (chave: string, id: string, de = semana.from, ate = semana.to, duracao = 60) =>
+    app.inject({
+      method: 'GET',
+      url: `/v1/availability?resource=${id}&from=${encodeURIComponent(de)}&to=${encodeURIComponent(ate)}&duration=${duracao}`,
+      headers: auth(chave),
+    });
+  const dias = (slots: Array<{ starts_at: string }>) => [...new Set(slots.map((s) => s.starts_at.slice(0, 10)))];
+
+  async function recursoComExpediente(chave: string, corpo: Record<string, unknown>) {
+    const { id } = (await criarRecurso(chave, corpo)).json();
+    const hours = [1, 2, 3, 4, 5].map((weekday) => ({ weekday, start: '09:00', end: '12:00' }));
+    await app.inject({ method: 'PUT', url: `/v1/resources/${id}/hours`, headers: auth(chave), payload: { hours } });
+    return id as string;
+  }
+
+  it('GET /v1/holidays: nacionais, facultativos, estaduais da UF e os do cliente (recorrentes projetados)', async () => {
+    const { key } = await createClient(db, 'Feriados', ['resources:read', 'resources:write']);
+    const municipal = await app.inject({ method: 'POST', url: '/v1/holidays', headers: auth(key), payload: { date: '2025-01-25', name: 'Aniversário de São Paulo', recurring: true } });
+    expect(municipal.statusCode).toBe(201);
+    expect(municipal.json()).toMatchObject({ date: '2025-01-25', type: 'client', recurring: true });
+    await app.inject({ method: 'POST', url: '/v1/holidays', headers: auth(key), payload: { date: '2026-12-31', name: 'Recesso' } });
+    expect((await app.inject({ method: 'POST', url: '/v1/holidays', headers: auth(key), payload: { date: '2026-12-31', name: 'De novo' } })).json().code).toBe('holiday_exists');
+
+    const r = await app.inject({ method: 'GET', url: '/v1/holidays?year=2026&uf=sp', headers: auth(key) });
+    expect(r.statusCode).toBe(200);
+    const lista: Array<{ date: string; type: string; name: string }> = r.json().data;
+    const tipo = (data: string) => lista.find((h) => h.date === data)?.type;
+    expect(tipo('2026-04-03')).toBe('national');
+    expect(tipo('2026-02-16')).toBe('optional');
+    expect(tipo('2026-07-09')).toBe('state');
+    expect(tipo('2026-01-25')).toBe('client');
+    expect(tipo('2026-12-31')).toBe('client');
+    expect(lista.map((h) => h.date)).toEqual([...lista.map((h) => h.date)].sort());
+    // Sem UF: sem estaduais; outro cliente não vê os feriados deste.
+    const semUf = (await app.inject({ method: 'GET', url: '/v1/holidays?year=2026', headers: auth(chaveA) })).json().data;
+    expect(semUf.some((h: { type: string }) => h.type === 'state' || h.type === 'client')).toBe(false);
+    expect((await app.inject({ method: 'GET', url: '/v1/holidays?year=2026&uf=XX', headers: auth(key) })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'DELETE', url: `/v1/holidays/${municipal.json().id}`, headers: auth(chaveA) })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'DELETE', url: `/v1/holidays/${municipal.json().id}`, headers: auth(key) })).statusCode).toBe(204);
+  });
+
+  it('disponibilidade: feriado nacional fecha o dia (20/11), expediente e exceção valem; contrato {data:[{starts_at, ends_at}]}', async () => {
+    const id = await recursoComExpediente(chaveA, { name: 'Box feriado' });
+    await app.inject({ method: 'POST', url: `/v1/resources/${id}/exceptions`, headers: auth(chaveA), payload: { date: '2026-11-18', closed: true } });
+    await app.inject({ method: 'POST', url: `/v1/resources/${id}/exceptions`, headers: auth(chaveA), payload: { date: '2026-11-19', intervals: [{ start: '14:00', end: '15:00' }] } });
+    const r = await disponivel(chaveA, id);
+    expect(r.statusCode).toBe(200);
+    const slots = r.json().data;
+    expect(dias(slots)).toEqual(['2026-11-16', '2026-11-17', '2026-11-19']);
+    expect(slots[0]).toEqual({ starts_at: '2026-11-16T09:00:00-03:00', ends_at: '2026-11-16T10:00:00-03:00' });
+    expect(slots.filter((s: { starts_at: string }) => s.starts_at.startsWith('2026-11-19')).map((s: { starts_at: string }) => s.starts_at.slice(11, 16))).toEqual(['14:00']);
+  });
+
+  it('UF do recurso fecha o feriado estadual; facultativo só fecha se o recurso pedir', async () => {
+    const julho = { from: '2026-07-06T00:00:00-03:00', to: '2026-07-11T00:00:00-03:00' }; // seg 06 a sex 10/07
+    const paulista = await recursoComExpediente(chaveA, { name: 'Sala SP', uf: 'SP' });
+    const semUf = await recursoComExpediente(chaveA, { name: 'Sala sem UF' });
+    expect(dias((await disponivel(chaveA, paulista, julho.from, julho.to)).json().data)).not.toContain('2026-07-09');
+    expect(dias((await disponivel(chaveA, semUf, julho.from, julho.to)).json().data)).toContain('2026-07-09');
+
+    const carnaval = { from: '2026-02-16T00:00:00-03:00', to: '2026-02-18T00:00:00-03:00' }; // seg e ter de Carnaval
+    expect(dias((await disponivel(chaveA, semUf, carnaval.from, carnaval.to)).json().data)).toEqual(['2026-02-16', '2026-02-17']);
+    await app.inject({ method: 'PATCH', url: `/v1/resources/${semUf}`, headers: auth(chaveA), payload: { closed_on_optional_holidays: true } });
+    expect((await disponivel(chaveA, semUf, carnaval.from, carnaval.to)).json().data).toEqual([]);
+  });
+
+  it('feriado do cliente fecha os recursos dele; Manaus em -04:00; erros de faixa e isolamento', async () => {
+    const { key } = await createClient(db, 'Clínica Norte', ['resources:read', 'resources:write']);
+    const id = await recursoComExpediente(key, { name: 'Dra. Norte', timezone: 'America/Manaus', slot_minutes: 30 });
+    await app.inject({ method: 'POST', url: '/v1/holidays', headers: auth(key), payload: { date: '2026-11-17', name: 'Recesso' } });
+    const slots = (await disponivel(key, id)).json().data;
+    expect(dias(slots)).toEqual(['2026-11-16', '2026-11-18', '2026-11-19']);
+    expect(slots[0].starts_at).toBe('2026-11-16T09:00:00-04:00');
+    expect(slots.filter((s: { starts_at: string }) => s.starts_at.startsWith('2026-11-16')).map((s: { starts_at: string }) => s.starts_at.slice(11, 16))).toEqual(['09:00', '09:30', '10:00', '10:30', '11:00']);
+
+    expect((await disponivel(key, id, semana.to, semana.from)).json().code).toBe('invalid_range');
+    expect((await disponivel(key, id, '2026-01-01T00:00:00-03:00', '2026-03-10T00:00:00-03:00')).json().code).toBe('invalid_range');
+    expect((await disponivel(key, id, '2026-11-16', semana.to)).statusCode).toBe(400);
+    expect((await disponivel(chaveA, id)).statusCode).toBe(404);
+    await app.inject({ method: 'DELETE', url: `/v1/resources/${id}`, headers: auth(key) });
+    expect((await disponivel(key, id)).json().data).toEqual([]);
+  });
+});

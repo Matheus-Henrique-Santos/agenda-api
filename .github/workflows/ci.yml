@@ -95,6 +95,19 @@ jobs:
           jq -e '.code == "overlapping_intervals" and .error.code == "overlapping_intervals"' err.json
           test "$(curl -s -o /dev/null -w '%{http_code}' "localhost:8110/v1/resources/$id/exceptions" -H "$H" -H "$J" -d '{"date":"2026-12-24","closed":true}')" = 201
           test "$(curl -s -o err.json -w '%{http_code}' "localhost:8110/v1/resources/$id/exceptions" -H "$H" -H "$J" -d '{"date":"2026-12-24","closed":true}')" = 409
+      - name: Feriados e disponibilidade (Corpus Christi facultativo, 20/11 nacional)
+        run: |
+          set -euo pipefail
+          H='Authorization: Bearer ag_dev_matheus_123'
+          J='content-type: application/json'
+          curl -fsS "localhost:8110/v1/holidays?year=2027&uf=SP" -H "$H" | tee f.json
+          jq -e '[.data[] | select(.date == "2027-05-27")][0].type == "optional"' f.json
+          jq -e '[.data[] | select(.date == "2027-07-09")][0].type == "state"' f.json
+          id=$(curl -fsS localhost:8110/v1/resources -H "$H" -H "$J" -d '{"name":"Sala","uf":"SP"}' | jq -r .id)
+          curl -fsS -X PUT "localhost:8110/v1/resources/$id/hours" -H "$H" -H "$J" \
+            -d '{"hours":[{"weekday":4,"start":"09:00","end":"11:00"},{"weekday":5,"start":"09:00","end":"11:00"}]}' > /dev/null
+          curl -fsS "localhost:8110/v1/availability?resource=$id&duration=60&from=2026-11-19T00:00:00-03:00&to=2026-11-21T00:00:00-03:00" -H "$H" | tee a.json
+          jq -e '[.data[].starts_at] == ["2026-11-19T09:00:00-03:00","2026-11-19T09:15:00-03:00","2026-11-19T09:30:00-03:00","2026-11-19T09:45:00-03:00","2026-11-19T10:00:00-03:00"]' a.json
       - name: Reinício mantém o seed idempotente
         run: |
           docker compose restart api

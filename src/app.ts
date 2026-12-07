@@ -3,7 +3,9 @@ import { serializerCompiler, validatorCompiler, type ZodTypeProvider } from 'fas
 import type { Config } from './config.js';
 import type { Db } from './db.js';
 import { ProblemError, sendProblem } from './problem.js';
+import { availabilityRoutes } from './routes/availability.js';
 import { healthRoutes } from './routes/health.js';
+import { holidaysRoutes } from './routes/holidays.js';
 import { meRoutes } from './routes/me.js';
 import { resourcesRoutes } from './routes/resources.js';
 
@@ -51,5 +53,7 @@ export async function buildApp(deps: Deps, opcoes: { logger?: boolean } = {}): P
   await app.register(healthRoutes(deps));
   await app.register(meRoutes(deps));
   await app.register(resourcesRoutes(deps));
+  await app.register(holidaysRoutes(deps));
+  await app.register(availabilityRoutes(deps));
   return app;
 }

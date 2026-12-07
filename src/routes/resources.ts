@@ -6,6 +6,7 @@ import type { Deps } from '../app.js';
 import { authenticate, requireScope } from '../auth.js';
 import { readIdempotencyKey, runIdempotent } from '../idempotency.js';
 import { ProblemError } from '../problem.js';
+import { isUf, UFS } from '../holidays.js';
 import { findIntervalProblem, formatClock, isCalendarDate, isIanaTimeZone, parseClock, type Interval } from '../time.js';
 
 interface ResourceRow {
@@ -14,6 +15,9 @@ interface ResourceRow {
   external_ref: string | null;
   capacity: number;
   timezone: string;
+  uf: string | null;
+  slot_minutes: number;
+  closed_on_optional_holidays: boolean;
   active: boolean;
   created_at: Date;
   updated_at: Date;
@@ -30,7 +34,7 @@ interface ExceptionRow {
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const COLUNAS = 'id, name, external_ref, capacity, timezone, active, created_at, updated_at';
+const COLUNAS = 'id, name, external_ref, capacity, timezone, uf, slot_minutes, closed_on_optional_holidays, active, created_at, updated_at';
 
 export const presentResource = (r: ResourceRow) => ({
   id: r.id,
@@ -38,6 +42,9 @@ export const presentResource = (r: ResourceRow) => ({
   external_ref: r.external_ref,
   capacity: r.capacity,
   timezone: r.timezone,
+  uf: r.uf,
+  slot_minutes: r.slot_minutes,
+  closed_on_optional_holidays: r.closed_on_optional_holidays,
   active: r.active,
   created_at: r.created_at.toISOString(),
   updated_at: r.updated_at.toISOString(),
@@ -59,6 +66,8 @@ const nome = z.string().trim().min(1).max(120);
 const referencia = z.string().trim().min(1).max(200);
 const capacidade = z.number().int().min(1).max(1000);
 const fuso = z.string().refine(isIanaTimeZone, 'fuso IANA inválido (ex.: America/Sao_Paulo)');
+const uf = z.string().toUpperCase().refine(isUf, `UF inválida (use ${UFS.join(', ')})`);
+const grade = z.number().int().min(5).max(240);
 const hora = z.string().refine((t) => parseClock(t) !== null, 'use HH:MM entre 00:00 e 24:00');
 const data = z.string().refine(isCalendarDate, 'use uma data válida AAAA-MM-DD');
 const intervalo = z.object({ start: hora, end: hora }).strict();
@@ -137,19 +146,27 @@ export function resourcesRoutes({ db }: Deps): FastifyPluginAsync {
         ...escrita,
         schema: {
           body: z
-            .object({ name: nome, external_ref: referencia.nullish(), capacity: capacidade.default(1), timezone: fuso.default('America/Sao_Paulo') })
+            .object({
+              name: nome,
+              external_ref: referencia.nullish(),
+              capacity: capacidade.default(1),
+              timezone: fuso.default('America/Sao_Paulo'),
+              uf: uf.nullish(),
+              slot_minutes: grade.default(15),
+              closed_on_optional_holidays: z.boolean().default(false),
+            })
             .strict(),
         },
       },
       async (request, reply) => {
         const chave = readIdempotencyKey(request.headers['idempotency-key']);
-        const { name, external_ref, capacity, timezone } = request.body;
+        const { name, external_ref, capacity, timezone, slot_minutes, closed_on_optional_holidays } = request.body;
         try {
           const resultado = await runIdempotent(db, request.client.id, chave, 'POST /v1/resources', request.body, async (tx) => {
             const { rows } = await tx.query<ResourceRow>(
-              `INSERT INTO resources (client_id, name, external_ref, capacity, timezone)
-               VALUES ($1, $2, $3, $4, $5) RETURNING ${COLUNAS}`,
-              [request.client.id, name, external_ref ?? null, capacity, timezone],
+              `INSERT INTO resources (client_id, name, external_ref, capacity, timezone, uf, slot_minutes, closed_on_optional_holidays)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING ${COLUNAS}`,
+              [request.client.id, name, external_ref ?? null, capacity, timezone, request.body.uf ?? null, slot_minutes, closed_on_optional_holidays],
             );
             return { status: 201, body: presentResource(rows[0]!) };
           });
@@ -206,7 +223,16 @@ export function resourcesRoutes({ db }: Deps): FastifyPluginAsync {
         schema: {
           params,
           body: z
-            .object({ name: nome.optional(), external_ref: referencia.nullable().optional(), capacity: capacidade.optional(), timezone: fuso.optional(), active: z.boolean().optional() })
+            .object({
+              name: nome.optional(),
+              external_ref: referencia.nullable().optional(),
+              capacity: capacidade.optional(),
+              timezone: fuso.optional(),
+              uf: uf.nullable().optional(),
+              slot_minutes: grade.optional(),
+              closed_on_optional_holidays: z.boolean().optional(),
+              active: z.boolean().optional(),
+            })
             .strict()
             .refine((b) => Object.keys(b).length > 0, 'informe ao menos um campo'),
         },
@@ -216,7 +242,8 @@ export function resourcesRoutes({ db }: Deps): FastifyPluginAsync {
         const b = request.body;
         try {
           const { rows } = await db.query<ResourceRow>(
-            `UPDATE resources SET name = $3, external_ref = $4, capacity = $5, timezone = $6, active = $7, updated_at = now()
+            `UPDATE resources SET name = $3, external_ref = $4, capacity = $5, timezone = $6, active = $7,
+                    uf = $8, slot_minutes = $9, closed_on_optional_holidays = $10, updated_at = now()
              WHERE id = $1 AND client_id = $2 RETURNING ${COLUNAS}`,
             [
               atual.id,
@@ -226,6 +253,9 @@ export function resourcesRoutes({ db }: Deps): FastifyPluginAsync {
               b.capacity ?? atual.capacity,
               b.timezone ?? atual.timezone,
               b.active ?? atual.active,
+              b.uf === undefined ? atual.uf : b.uf,
+              b.slot_minutes ?? atual.slot_minutes,
+              b.closed_on_optional_holidays ?? atual.closed_on_optional_holidays,
             ],
           );
           return presentResource(rows[0]!);
