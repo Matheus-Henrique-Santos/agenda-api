@@ -190,6 +190,46 @@ jobs:
             sleep 0.5
           done
           curl -fsS "localhost:8110/v1/webhooks/$wh/deliveries" -H "$H" | jq -e '.data[0] | .event == "booking.created" and .status == "pending" and .attempts >= 1 and .last_error != null'
+      - name: Fluxo completo com webhook recebido e assinatura conferida (recurso → disponibilidade → reserva → booking.created)
+        run: |
+          set -euo pipefail
+          H='Authorization: Bearer ag_dev_matheus_123'
+          J='content-type: application/json'
+          # Receptor na rede do compose: grava cada entrega (cabeçalho + corpo cru em base64) no log.
+          docker run -d --name receptor --network agenda-api_default python:3.13-alpine python -u -c '
+          import base64, json, http.server
+          class H(http.server.BaseHTTPRequestHandler):
+              def do_POST(self):
+                  corpo = self.rfile.read(int(self.headers["Content-Length"]))
+                  print(json.dumps({"sig": self.headers.get("X-Agenda-Signature"), "body": base64.b64encode(corpo).decode()}), flush=True)
+                  self.send_response(204); self.end_headers()
+          http.server.HTTPServer(("0.0.0.0", 8080), H).serve_forever()'
+          wh=$(curl -fsS localhost:8110/v1/webhooks -H "$H" -H "$J" -d '{"url":"http://receptor:8080/agenda","events":["booking.created"]}' | tee wh.json | jq -r .id)
+          segredo=$(jq -r .secret wh.json)
+          sala=$(curl -fsS localhost:8110/v1/resources -H "$H" -H "$J" -d '{"name":"Sala e2e","external_ref":"e2e:sala:1"}' | jq -r .id)
+          curl -fsS -X PUT "localhost:8110/v1/resources/$sala/hours" -H "$H" -H "$J" -d '{"hours":[{"weekday":2,"start":"08:00","end":"10:00"}]}' > /dev/null
+          inicio=$(curl -fsS "localhost:8110/v1/availability?resource=$sala&duration=30&from=2027-06-01T00:00:00-03:00&to=2027-06-02T00:00:00-03:00" -H "$H" | jq -r '.data[0].starts_at')
+          test "$inicio" = 2027-06-01T08:00:00-03:00
+          reserva=$(curl -fsS localhost:8110/v1/bookings -H "$H" -H "$J" -H 'Idempotency-Key: e2e-1' \
+            -d "{\"resource_id\":\"$sala\",\"starts_at\":\"$inicio\",\"ends_at\":\"2027-06-01T08:30:00-03:00\",\"external_ref\":\"e2e-1\"}" | jq -r .id)
+          for _ in $(seq 1 40); do
+            docker logs receptor 2>/dev/null | grep -q '"sig"' && break
+            sleep 0.5
+          done
+          linha=$(docker logs receptor 2>/dev/null | grep '"sig"' | head -n 1)
+          echo "$linha" | jq -r .body | base64 -d > corpo.json
+          jq -e --arg id "$reserva" '.type == "booking.created" and .data.id == $id and .data.external_ref == "e2e-1"' corpo.json
+          sig=$(echo "$linha" | jq -r .sig)
+          t=$(echo "$sig" | sed -E 's/.*t=([0-9]+).*/\1/')
+          v1=$(echo "$sig" | sed -E 's/.*v1=([0-9a-f]+).*/\1/')
+          esperado=$( { printf '%s.' "$t"; cat corpo.json; } | openssl dgst -sha256 -hmac "$segredo" | awk '{print $NF}')
+          test "$v1" = "$esperado"
+          for _ in $(seq 1 20); do
+            [ "$(curl -fsS "localhost:8110/v1/webhooks/$wh/deliveries" -H "$H" | jq -r '.data[0].status')" = delivered ] && break
+            sleep 0.5
+          done
+          curl -fsS "localhost:8110/v1/webhooks/$wh/deliveries" -H "$H" | jq -e '.data[0].status == "delivered" and .data[0].attempts == 1'
+          docker rm -f receptor > /dev/null
       - name: Reinício mantém o seed idempotente
         run: |
           docker compose restart api
