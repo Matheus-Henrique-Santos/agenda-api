@@ -45,3 +45,43 @@ describe('app sem banco real', () => {
     expect(n.json()).toMatchObject({ code: 'not_found', error: { code: 'not_found' } });
   });
 });
+
+describe('OpenAPI', () => {
+  it('GET /openapi.json descreve as rotas, a chave Bearer e os erros problem+json; /docs serve o Swagger UI', async () => {
+    const app = await montar(true);
+    const r = await app.inject({ method: 'GET', url: '/openapi.json' });
+    expect(r.statusCode).toBe(200);
+    const spec = r.json() as {
+      openapi: string;
+      components: { securitySchemes: Record<string, { scheme: string }> };
+      paths: Record<string, Record<string, { responses: Record<string, unknown>; parameters?: Array<{ name: string; in: string }>; security?: unknown[] }>>;
+    };
+    expect(spec.openapi).toBe('3.1.0');
+    expect(spec.components.securitySchemes['chave']?.scheme).toBe('bearer');
+    for (const rota of [
+      '/v1/resources',
+      '/v1/resources/{id}',
+      '/v1/resources/{id}/hours',
+      '/v1/resources/{id}/exceptions',
+      '/v1/holidays',
+      '/v1/availability',
+      '/v1/bookings',
+      '/v1/bookings/{id}',
+      '/v1/bookings/{id}/cancel',
+      '/v1/webhooks',
+      '/v1/webhooks/{id}/deliveries',
+    ]) {
+      expect(spec.paths, rota).toHaveProperty([rota]);
+    }
+    const reservar = spec.paths['/v1/bookings']!['post']!;
+    expect(Object.keys(reservar.responses)).toEqual(expect.arrayContaining(['200', '201', '409', '422']));
+    expect(reservar.parameters?.some((p) => p.in === 'header' && p.name === 'idempotency-key')).toBe(true);
+    expect(Object.keys(spec.paths['/v1/webhooks/{id}']!['delete']!.responses)).toContain('204');
+    expect(spec.paths['/health']!['get']!.security).toEqual([]);
+    expect(spec.paths).not.toHaveProperty(['/openapi.json']);
+
+    const docs = await app.inject({ method: 'GET', url: '/docs/' });
+    expect(docs.statusCode).toBe(200);
+    expect(docs.headers['content-type']).toContain('text/html');
+  });
+});

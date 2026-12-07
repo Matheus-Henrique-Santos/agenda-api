@@ -69,6 +69,8 @@ jobs:
         run: |
           set -euo pipefail
           curl -fsS localhost:8110/health | jq -e '.database == "up"'
+          curl -fsS localhost:8110/openapi.json | jq -e '.openapi == "3.1.0" and (.paths | has("/v1/bookings"))'
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8110/docs/)" = 200
           curl -fsS localhost:8110/v1/me -H 'Authorization: Bearer ag_dev_matheus_123' | tee me.json
           jq -e '.name == "Matheus" and (.scopes | index("admin"))' me.json
           test "$(curl -s -o err.json -w '%{http_code}' localhost:8110/v1/me)" = 401

@@ -68,6 +68,8 @@ docker compose exec api node dist/cli.js create-client --name Torque --scopes re
 
 ## API (v1)
 
+Documentação interativa: **http://localhost:8110/docs** (Swagger UI) e o contrato em `GET /openapi.json` (OpenAPI 3.1 gerado dos mesmos schemas zod que validam as requisições — não tem como a documentação divergir da validação).
+
 Autenticação: `Authorization: Bearer ag_…`. JSON em snake_case. Escopos: `resources:read`, `resources:write`, `bookings:read`, `bookings:write`, `webhooks:manage`, `admin` (vale todos).
 
 | Método | Rota | O que faz |
@@ -173,7 +175,8 @@ O CI roda tipos, testes, auditoria, ShellCheck/PSScriptAnalyzer/Pester dos scrip
 - [x] C — reservas com capacidade e sem sobreposição sob concorrência (mover, cancelar, listar)
 - [x] D1 — webhooks assinados (HMAC) das reservas, com reentrega e anti-SSRF
 - [x] D2 — lembretes (`booking.reminder`) por antecedência do recurso
-- [ ] E — OpenAPI 3.1 + Swagger UI, SDK TypeScript e pacote Laravel
+- [x] E1 — OpenAPI 3.1 + Swagger UI (`/docs`)
+- [ ] E2 — SDK TypeScript e pacote Laravel
 
 ## Licença
 
