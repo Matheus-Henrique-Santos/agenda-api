@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
 import type { Db } from '../src/db.js';
+import { DEV_KEY } from '../src/keys.js';
 
 const config = loadConfig({ DATABASE_URL: 'postgres://x' });
 
@@ -43,6 +44,21 @@ describe('app sem banco real', () => {
     const n = await (await montar(true)).inject({ method: 'GET', url: '/v2/nada' });
     expect(n.statusCode).toBe(404);
     expect(n.json()).toMatchObject({ code: 'not_found', error: { code: 'not_found' } });
+  });
+});
+
+describe('chave dev em production', () => {
+  const cliente = { id: '9b2f6a1e-3c4d-4e5f-8a9b-0c1d2e3f4a5b', name: 'Matheus', scopes: ['admin'], active: true };
+  const comBanco = (appEnv: 'production' | 'local') =>
+    buildApp({ config: loadConfig({ DATABASE_URL: 'postgres://x', APP_ENV: appEnv }), db: { query: async () => ({ rows: [cliente] }) } as unknown as Db });
+
+  it('ag_dev_ existe no banco mas não autentica em production; outras chaves seguem valendo', async () => {
+    const prod = await comBanco('production');
+    const r = await prod.inject({ method: 'GET', url: '/v1/me', headers: { authorization: `Bearer ${DEV_KEY}` } });
+    expect(r.statusCode).toBe(401);
+    expect(r.json()).toMatchObject({ code: 'unauthorized' });
+    expect((await prod.inject({ method: 'GET', url: '/v1/me', headers: { authorization: 'Bearer ag_live_abcdefghijkl' } })).statusCode).toBe(200);
+    expect((await (await comBanco('local')).inject({ method: 'GET', url: '/v1/me', headers: { authorization: `Bearer ${DEV_KEY}` } })).statusCode).toBe(200);
   });
 });
 

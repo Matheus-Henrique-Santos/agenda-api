@@ -416,6 +416,47 @@ describe('reservas', () => {
     expect((await reservar(chave, { resource_id: id, starts_at: '2027-05-24 09:00', ends_at: em('10:00') })).statusCode).toBe(400);
   });
 
+  it('horário que já passou → 422 booking_in_past (criar e mover); tolerância de 5 min', async () => {
+    const id = await recurso(chave, {}, false);
+    const daqui = (min: number) => new Date(Date.now() + min * 60_000).toISOString();
+    const passado = await reservar(chave, { resource_id: id, starts_at: daqui(-60), ends_at: daqui(-30) });
+    expect(passado.statusCode).toBe(422);
+    expect(passado.json().code).toBe('booking_in_past');
+    expect((await reservar(chave, { resource_id: id, starts_at: daqui(-2), ends_at: daqui(30) })).statusCode).toBe(201);
+
+    const futura = (await reservar(chave, { resource_id: id, starts_at: daqui(120), ends_at: daqui(150) })).json();
+    const mover = await app.inject({ method: 'PATCH', url: `/v1/bookings/${futura.id}`, headers: auth(chave), payload: { starts_at: daqui(-120), ends_at: daqui(-90) } });
+    expect(mover.statusCode).toBe(422);
+    expect(mover.json().code).toBe('booking_in_past');
+    // só metadata não mexe no horário: segue valendo
+    expect((await app.inject({ method: 'PATCH', url: `/v1/bookings/${futura.id}`, headers: auth(chave), payload: { metadata: { nota: 'ok' } } })).statusCode).toBe(200);
+  });
+
+  it('capacidade é relida depois da trava: aumento feito enquanto a reserva esperava vale', async () => {
+    const id = await recurso(chave, { capacity: 1 });
+    const corpo = { resource_id: id, starts_at: em('09:00', '2027-05-31'), ends_at: em('10:00', '2027-05-31') };
+    expect((await reservar(chave, corpo)).statusCode).toBe(201);
+
+    // Outra transação segura a trava do recurso (como uma reserva concorrente em andamento).
+    const segurando = await db.connect();
+    try {
+      await segurando.query('BEGIN');
+      await segurando.query("SELECT pg_advisory_xact_lock(hashtextextended('agenda:resource:' || $1, 0))", [id]);
+      const pedido = reservar(chave, corpo);
+      // espera o pedido ficar parado na trava
+      for (let i = 0; i < 100; i++) {
+        const { rows } = await db.query<{ n: number }>("SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted");
+        if (rows[0]!.n > 0) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      await db.query('UPDATE resources SET capacity = 2 WHERE id = $1', [id]);
+      await segurando.query('COMMIT');
+      expect((await pedido).statusCode).toBe(201);
+    } finally {
+      segurando.release();
+    }
+  });
+
   it('recurso sem expediente (como o Torque cria) aceita qualquer horário; desativado → 422', async () => {
     const id = await recurso(chave, { external_ref: 'torque:workshop:9:bay:1' }, false);
     const r = await reservar(chave, { resource_id: id, starts_at: em('19:00', '2027-09-07'), ends_at: em('20:00', '2027-09-07') });

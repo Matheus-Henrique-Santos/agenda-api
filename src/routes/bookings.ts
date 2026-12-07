@@ -117,6 +117,26 @@ async function lockResource(tx: Executor, resourceId: string): Promise<void> {
   await tx.query("SELECT pg_advisory_xact_lock(hashtextextended('agenda:resource:' || $1, 0))", [resourceId]);
 }
 
+/**
+ * Pega o recurso já com a trava: lê uma vez para conferir o dono (404 sem travar recurso alheio),
+ * trava e relê — capacidade e "active" podem ter mudado enquanto a requisição esperava a trava.
+ */
+async function lockedResourceOf(tx: Executor, clientId: string, id: string): Promise<ResourceRow> {
+  const recurso = await resourceOf(tx, clientId, id);
+  await lockResource(tx, recurso.id);
+  return resourceOf(tx, clientId, recurso.id);
+}
+
+/** Tolerância para relógios de cliente um pouco atrasados (ex.: reserva "agora" feita no balcão). */
+export const PAST_TOLERANCE_MINUTES = 5;
+
+/** Reservar (ou mover para) um horário que já começou não faz sentido e geraria lembretes inúteis. */
+export function assertNotPast(inicio: DateTime, agora: DateTime = DateTime.now()): void {
+  if (inicio < agora.minus({ minutes: PAST_TOLERANCE_MINUTES })) {
+    throw new ProblemError(422, 'booking_in_past', 'O horário já passou: reserve um horário futuro.');
+  }
+}
+
 /** Expediente, exceções e feriados (422 outside_hours) e depois capacidade (409 slot_unavailable). */
 async function assertBookable(
   tx: Executor,
@@ -194,8 +214,8 @@ export function bookingsRoutes({ db }: Deps): FastifyPluginAsync {
         const { inicio, fim } = parsePeriod(request.body.starts_at, request.body.ends_at);
         const clientId = request.client.id;
         const resultado = await runIdempotent(db, clientId, chave, 'POST /v1/bookings', request.body, async (tx) => {
-          const recurso = await resourceOf(tx, clientId, resource_id);
-          await lockResource(tx, recurso.id);
+          assertNotPast(inicio);
+          const recurso = await lockedResourceOf(tx, clientId, resource_id);
           await assertBookable(tx, clientId, recurso, inicio, fim);
           const { rows } = await tx.query<{ id: string }>(
             `INSERT INTO bookings (client_id, resource_id, starts_at, ends_at, external_ref, metadata)
@@ -297,8 +317,8 @@ export function bookingsRoutes({ db }: Deps): FastifyPluginAsync {
             destino !== atual.resource_id || +inicio.toJSDate() !== +atual.starts_at || +fim.toJSDate() !== +atual.ends_at;
           if (mudouHorario) {
             // Mover segue as regras de uma reserva nova; ela mesma não conta como ocupação.
-            const recurso = await resourceOf(tx, clientId, destino);
-            await lockResource(tx, recurso.id);
+            assertNotPast(inicio);
+            const recurso = await lockedResourceOf(tx, clientId, destino);
             await assertBookable(tx, clientId, recurso, inicio, fim, atual.id);
           }
           await tx.query(

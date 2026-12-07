@@ -4,6 +4,7 @@ import Fastify, { type FastifyError, type FastifyInstance } from 'fastify';
 import { jsonSchemaTransform, serializerCompiler, validatorCompiler, type ZodTypeProvider } from 'fastify-type-provider-zod';
 import type { Config } from './config.js';
 import type { Db } from './db.js';
+import { DEV_KEY } from './keys.js';
 import { ProblemError, sendProblem } from './problem.js';
 import { availabilityRoutes } from './routes/availability.js';
 import { bookingsRoutes } from './routes/bookings.js';
@@ -55,6 +56,16 @@ export async function buildApp(deps: Deps, opcoes: { logger?: boolean } = {}): P
   });
 
   await registerOpenApi(app);
+  // A chave dev é pública (README, scripts): em production nunca autentica, mesmo que exista no
+  // banco (ex.: dump de desenvolvimento restaurado). Hook na raiz vale para todas as rotas.
+  if (deps.config.APP_ENV === 'production') {
+    app.addHook('onRequest', async (request) => {
+      const [esquema, chave] = (request.headers.authorization ?? '').split(' ', 2);
+      if (esquema?.toLowerCase() === 'bearer' && chave === DEV_KEY) {
+        throw new ProblemError(401, 'unauthorized', 'Chave de API inválida ou desativada.');
+      }
+    });
+  }
   await app.register(healthRoutes(deps));
   await app.register(meRoutes(deps));
   await app.register(resourcesRoutes(deps));
