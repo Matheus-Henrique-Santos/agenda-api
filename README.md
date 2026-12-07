@@ -161,6 +161,17 @@ Todo erro é `application/problem+json`:
 | 422 | `outside_hours`, `resource_inactive` | Reserva fora do expediente/feriado/dia fechado, ou recurso desativado |
 | 422 | `booking_in_past` | Criar ou mover para um horário que começou há mais de 5 minutos |
 
+## Imagem Docker
+
+A cada push na `main` com o CI verde, a imagem é publicada no GitHub Container Registry:
+
+```bash
+docker pull ghcr.io/matheus-henrique-santos/agenda-api:latest      # última da main
+docker pull ghcr.io/matheus-henrique-santos/agenda-api:sha-<curto> # fixa num commit (recomendado em outro projeto)
+```
+
+Para usar em outro `compose.yaml`, troque o `build: .` do serviço `api` por `image: ghcr.io/matheus-henrique-santos/agenda-api:sha-<curto>` e mantenha as mesmas variáveis de ambiente do [`compose.yaml`](compose.yaml) deste repositório. A imagem roda como usuário não-root e traz o rótulo `org.opencontainers.image.revision` com o commit de origem.
+
 ## Desenvolvimento
 
 ```bash
