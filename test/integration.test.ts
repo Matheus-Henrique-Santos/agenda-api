@@ -663,7 +663,7 @@ describe('lembretes', () => {
     const k = (await createClient(db, 'Lembretes', ['resources:read', 'resources:write', 'bookings:write', 'webhooks:manage'])).key;
     const hook = await app.inject({ method: 'POST', url: '/v1/webhooks', headers: auth(k), payload: { url: 'http://127.0.0.1:9/x', events: ['booking.reminder'] } });
     const webhookId = hook.json().id as string;
-    const recurso = await criarRecurso(k, { name: 'Box lembrete', reminder_offsets: [60, 60, 1440] });
+    const recurso = await criarRecurso(k, { name: 'Box lembrete', capacity: 5, reminder_offsets: [60, 60, 1440] });
     expect(recurso.json().reminder_offsets).toEqual([1440, 60]);
     const id = recurso.json().id as string;
     const daqui = (min: number) => new Date(Date.now() + min * 60_000).toISOString();
@@ -692,7 +692,8 @@ describe('lembretes', () => {
     ]);
 
     // Mover a de 3 h para daqui a 45 min: novo horário → lembrete de 60 min (e de 24 h) para ele.
-    await app.inject({ method: 'PATCH', url: `/v1/bookings/${em3h.id}`, headers: auth(k), payload: { starts_at: daqui(45), ends_at: daqui(75) } });
+    const movida0 = await app.inject({ method: 'PATCH', url: `/v1/bookings/${em3h.id}`, headers: auth(k), payload: { starts_at: daqui(45), ends_at: daqui(75) } });
+    expect(movida0.statusCode).toBe(200);
     expect(await emitDueReminders(db)).toBe(2);
     const movida = (await lembretes()).filter((l) => l.id === em3h.id);
     expect(movida.map((l) => l.reminder_offset_minutes).sort()).toEqual([1440, 1440, 60].sort());
