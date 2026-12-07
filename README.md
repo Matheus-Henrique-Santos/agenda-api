@@ -176,7 +176,8 @@ O CI roda tipos, testes, auditoria, ShellCheck/PSScriptAnalyzer/Pester dos scrip
 - [x] D1 — webhooks assinados (HMAC) das reservas, com reentrega e anti-SSRF
 - [x] D2 — lembretes (`booking.reminder`) por antecedência do recurso
 - [x] E1 — OpenAPI 3.1 + Swagger UI (`/docs`)
-- [ ] E2 — SDK TypeScript e pacote Laravel
+- [x] E2a — SDK TypeScript sem dependências ([sdk/typescript](sdk/typescript/README.md)) com `verifyWebhook`
+- [ ] E2b — pacote Laravel (cliente + middleware de webhook)
 
 ## Licença
 
