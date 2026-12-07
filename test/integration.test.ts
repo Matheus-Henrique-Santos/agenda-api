@@ -10,6 +10,7 @@ import { createPool, migrate, type Db } from '../src/db.js';
 import { DEV_KEY } from '../src/keys.js';
 import { deliverDue, sign } from '../src/webhooks.js';
 import { emitDueReminders } from '../src/reminders.js';
+import { sweepIdempotencyKeys } from '../src/idempotency.js';
 
 let pg: StartedPostgreSqlContainer;
 let db: Db;
@@ -771,5 +772,70 @@ describe('lembretes', () => {
     await app.inject({ method: 'POST', url: '/v1/bookings', headers: auth(k), payload: { resource_id: mudo.id, starts_at: daqui(10), ends_at: daqui(20) } });
     expect(await emitDueReminders(db)).toBe(0);
     expect((await criarRecurso(k, { name: 'Ruim', reminder_offsets: [1] })).statusCode).toBe(400);
+  });
+
+  it('cancelamento em andamento: a reserva travada é pulada e, cancelada, não recebe lembrete', async () => {
+    const k = (await createClient(db, 'Corrida', ['resources:read', 'resources:write', 'bookings:write', 'webhooks:manage'])).key;
+    const hook = await app.inject({ method: 'POST', url: '/v1/webhooks', headers: auth(k), payload: { url: 'http://127.0.0.1:9/x', events: ['booking.reminder'] } });
+    const { id: recurso } = (await criarRecurso(k, { name: 'Box corrida', reminder_offsets: [60] })).json();
+    const daqui = (min: number) => new Date(Date.now() + min * 60_000).toISOString();
+    const reserva = (
+      await app.inject({ method: 'POST', url: '/v1/bookings', headers: auth(k), payload: { resource_id: recurso, starts_at: daqui(30), ends_at: daqui(60) } })
+    ).json();
+
+    // Outra transação está no meio do cancelamento (linha já atualizada, ainda sem COMMIT).
+    const cancelando = await db.connect();
+    try {
+      await cancelando.query('BEGIN');
+      await cancelando.query("UPDATE bookings SET status = 'cancelled', cancelled_at = now() WHERE id = $1", [reserva.id]);
+      const inicio = Date.now();
+      expect(await emitDueReminders(db)).toBe(0); // pulada, sem esperar a trava
+      expect(Date.now() - inicio).toBeLessThan(3000);
+      await cancelando.query('COMMIT');
+    } finally {
+      cancelando.release();
+    }
+    expect(await emitDueReminders(db)).toBe(0);
+    const { rows } = await db.query("SELECT 1 FROM webhook_deliveries WHERE webhook_id = $1 AND event = 'booking.reminder'", [hook.json().id]);
+    expect(rows).toHaveLength(0);
+  });
+});
+
+describe('manutenção e limites', () => {
+  it('varredura apaga Idempotency-Key com mais de 24 h em lotes e mantém as recentes (que seguem repetindo)', async () => {
+    const { key, client: { id: clientId } } = await createClient(db, 'Varredura', ['resources:read', 'resources:write']);
+    for (const chave of ['velha-1', 'velha-2', 'velha-3']) {
+      await db.query(
+        "INSERT INTO idempotency_keys (client_id, key, fingerprint, created_at) VALUES ($1, $2, repeat('0', 64), now() - interval '25 hours')",
+        [clientId, chave],
+      );
+    }
+    const recente = await criarRecurso(key, { name: 'Recente' }, 'recente-1');
+    expect(recente.statusCode).toBe(201);
+
+    expect(await sweepIdempotencyKeys(db, 24, 2)).toBeGreaterThanOrEqual(3); // lote 2: precisa de mais de uma volta
+    const { rows } = await db.query<{ key: string }>('SELECT key FROM idempotency_keys WHERE client_id = $1', [clientId]);
+    expect(rows.map((r) => r.key)).toEqual(['recente-1']);
+    const repetida = await criarRecurso(key, { name: 'Recente' }, 'recente-1');
+    expect(repetida.statusCode).toBe(200);
+    expect(repetida.json().id).toBe(recente.json().id);
+    expect(await sweepIdempotencyKeys(db)).toBe(0);
+  });
+
+  it('disponibilidade com mais de 5.000 horários livres → 422 window_too_large', async () => {
+    const { id } = (await criarRecurso(chaveA, { name: 'Sem expediente', slot_minutes: 5 })).json();
+    const consulta = (ate: string) =>
+      app.inject({
+        method: 'GET',
+        url: `/v1/availability?resource=${id}&from=${encodeURIComponent('2027-03-01T00:00:00-03:00')}&to=${encodeURIComponent(ate)}&duration=5`,
+        headers: auth(chaveA),
+      });
+    const grande = await consulta('2027-04-30T00:00:00-03:00'); // 60 dias × 288 horários
+    expect(grande.statusCode).toBe(422);
+    expect(grande.json().code).toBe('window_too_large');
+    expect(grande.json().error.code).toBe('window_too_large');
+    const dia = await consulta('2027-03-02T00:00:00-03:00');
+    expect(dia.statusCode).toBe(200);
+    expect(dia.json().data).toHaveLength(288);
   });
 });

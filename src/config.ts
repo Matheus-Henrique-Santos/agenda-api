@@ -19,6 +19,9 @@ const esquema = z.object({
     .transform((v) => (v === undefined ? undefined : v === 'true' || v === '1')),
   WEBHOOKS_POLL_MS: z.coerce.number().int().min(100).max(60_000).default(1000),
   REMINDERS_POLL_MS: z.coerce.number().int().min(1000).max(600_000).default(30_000),
+  // Idempotency-Key vale por IDEMPOTENCY_TTL_HOURS; a varredura apaga as vencidas a cada IDEMPOTENCY_SWEEP_MS.
+  IDEMPOTENCY_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(24),
+  IDEMPOTENCY_SWEEP_MS: z.coerce.number().int().min(60_000).max(86_400_000).default(3_600_000),
 });
 
 export type Config = z.infer<typeof esquema>;

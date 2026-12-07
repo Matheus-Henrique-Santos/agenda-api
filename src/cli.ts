@@ -5,6 +5,7 @@ import { createClient, seedDevClient } from './clients.js';
 import { loadConfig } from './config.js';
 import { createPool, migrate } from './db.js';
 import { DEV_KEY, parseScopes } from './keys.js';
+import { sweepIdempotencyKeys } from './idempotency.js';
 import { startReminderLoop } from './reminders.js';
 import { startDeliveryLoop } from './webhooks.js';
 
@@ -19,7 +20,12 @@ async function serve(): Promise<void> {
   const app = await buildApp({ config, db }, { logger: true });
   const pararEntregas = startDeliveryLoop({ db, config }, config.WEBHOOKS_POLL_MS, (m, e) => app.log.error({ err: e }, m));
   const pararLembretes = startReminderLoop(db, config.REMINDERS_POLL_MS, (m, e) => app.log.error({ err: e }, m));
+  const varrer = () =>
+    sweepIdempotencyKeys(db, config.IDEMPOTENCY_TTL_HOURS).catch((e) => app.log.error({ err: e }, 'falha ao varrer Idempotency-Key'));
+  const varredura = setInterval(varrer, config.IDEMPOTENCY_SWEEP_MS);
+  void varrer();
   const encerrar = async () => {
+    clearInterval(varredura);
     await app.close();
     await pararLembretes();
     await pararEntregas();
