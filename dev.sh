@@ -30,12 +30,10 @@ checar_portas() {
   if [[ -n "$(docker compose ps -q --status running api 2>/dev/null)" ]]; then
     return
   fi
-  for porta in "$APP_PORT"; do
-    if porta_ocupada "$porta"; then
-      dono="$(docker ps --filter "publish=$porta" --format '{{.Names}}' | head -n1)"
-      falha "porta $porta em uso${dono:+ pelo container $dono}. Pare o outro processo ou mude a porta no .env."
-    fi
-  done
+  if porta_ocupada "$APP_PORT"; then
+    dono="$(docker ps --filter "publish=$APP_PORT" --format '{{.Names}}' | head -n1)"
+    falha "porta $APP_PORT em uso${dono:+ pelo container $dono}. Pare o outro processo ou mude a porta no .env."
+  fi
 }
 
 avisar_mnt_c() {
