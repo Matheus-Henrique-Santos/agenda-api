@@ -129,10 +129,10 @@ X-Agenda-Signature: t=1795528800,v1=3a9f…
 
 - **Assinatura**: `v1 = HMAC-SHA256(secret, "<t>.<corpo cru>")` em hex; recuse `t` com mais de 5 minutos de diferença. É o formato que o `WebhookSignature` do Torque já confere.
 - **Entrega**: resposta 2xx confirma; qualquer outra coisa (ou rede) tenta de novo em 30 s, 1 min, 2 min… (dobra, teto 6 h), até 8 tentativas → `failed`. Entregas saem em paralelo: ordene pelo `created_at` do evento e deduplique pelo `id`.
-- **Lembretes**: cada recurso tem `reminder_offsets` (minutos antes do início, padrão `[1440]` = 24 h; até 5 valores de 5 min a 30 dias; `[]` desliga). Quando a reserva confirmada entra na antecedência, sai **um** `booking.reminder` com `data.reminder_offset_minutes`. Mover a reserva gera o lembrete do novo horário; cancelada não lembra. A busca roda a cada `REMINDERS_POLL_MS` (padrão 30 s) e a chave (reserva, antecedência, horário) impede repetição mesmo com várias instâncias.
+- **Lembretes**: cada recurso tem `reminder_offsets` (minutos antes do início, padrão `[1440]` = 24 h; até 5 valores de 5 min a 30 dias; `[]` desliga). Quando a reserva confirmada entra na antecedência, sai **um** `booking.reminder` com `data.reminder_offset_minutes`. Mover a reserva gera o lembrete do novo horário; cancelada não lembra — nem quando o cancelamento acontece no mesmo instante da busca (a reserva fica travada até o lembrete ser gravado). A busca roda a cada `REMINDERS_POLL_MS` (padrão 30 s) e a chave (reserva, antecedência, horário) impede repetição mesmo com várias instâncias.
 - **Anti-SSRF**: em produção a URL precisa ser `https` e resolver só para IPs públicos; o IP conferido é o mesmo usado na conexão (sem DNS rebinding). Fora de produção, receptor local é aceito (`WEBHOOKS_ALLOW_PRIVATE`). Como a API roda em container, `localhost` é o próprio container: para um receptor no seu PC use `http://host.docker.internal:<porta>/...` (funciona no Docker Desktop e, pelo `extra_hosts` do compose, no Docker Engine do WSL).
 
-**Idempotency-Key** (1–200 caracteres ASCII visíveis, por cliente): o mesmo pedido com a mesma chave devolve **200** com o mesmo corpo e o cabeçalho `Idempotent-Replayed: true`; a mesma chave com outro corpo → **422** `idempotency_key_reused`. Se a operação falhar, a chave fica livre para nova tentativa.
+**Idempotency-Key** (1–200 caracteres ASCII visíveis, por cliente): o mesmo pedido com a mesma chave devolve **200** com o mesmo corpo e o cabeçalho `Idempotent-Replayed: true`; a mesma chave com outro corpo → **422** `idempotency_key_reused`. Se a operação falhar, a chave fica livre para nova tentativa. A garantia vale por 24 h (`IDEMPOTENCY_TTL_HOURS`); depois disso a chave é apagada por uma varredura periódica e pode ser reutilizada.
 
 ### Erros
 
@@ -157,6 +157,7 @@ Todo erro é `application/problem+json`:
 | 409 | `booking_cancelled` | Tentativa de mover reserva cancelada |
 | 422 | `overlapping_intervals`, `invalid_interval`, `invalid_exception`, `idempotency_key_reused` | Regra violada |
 | 422 | `invalid_range` | Em `availability`: `to` antes de `from` ou mais de 62 dias; em reservas: fim antes do início ou mais de 24 horas |
+| 422 | `window_too_large` | Em `availability`: a janela teria mais de 5.000 horários livres (ex.: 62 dias em grade de 5 min); consulte um período menor ou uma duração maior |
 | 422 | `insecure_webhook_url`, `webhook_url_not_allowed` | Webhook em produção sem https ou apontando para rede privada |
 | 422 | `outside_hours`, `resource_inactive` | Reserva fora do expediente/feriado/dia fechado, ou recurso desativado |
 | 422 | `booking_in_past` | Criar ou mover para um horário que começou há mais de 5 minutos |

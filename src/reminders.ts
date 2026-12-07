@@ -6,7 +6,9 @@ import { enqueueEvent } from './webhooks.js';
  * Emite booking.reminder para as reservas confirmadas que chegaram na antecedência de lembrete do recurso
  * e ainda não começaram. Cada (reserva, antecedência, horário) é gravado uma vez em booking_reminders,
  * na mesma transação do evento: rodar de novo (ou em dois processos) não repete; mover a reserva cria
- * um lembrete para o novo horário; cancelada sai da busca. Devolve quantos lembretes emitiu.
+ * um lembrete para o novo horário; cancelada sai da busca. A reserva fica travada (FOR UPDATE) até o COMMIT:
+ * um cancelamento em andamento é pulado (SKIP LOCKED) e, se confirmar, a reserva não volta mais na busca;
+ * um cancelamento que chega depois espera o lembrete já decidido. Devolve quantos lembretes emitiu.
  */
 export async function emitDueReminders(db: Db, limite = 200): Promise<number> {
   const tx = await db.connect();
@@ -26,6 +28,7 @@ export async function emitDueReminders(db: Db, limite = 200): Promise<number> {
                            WHERE br.booking_id = b.id AND br.offset_minutes = o.minutos AND br.starts_at = b.starts_at)
         ORDER BY b.starts_at
         LIMIT $1
+          FOR UPDATE OF b SKIP LOCKED
        ON CONFLICT DO NOTHING
        RETURNING booking_id, offset_minutes,
                  (SELECT client_id FROM bookings WHERE id = booking_id) AS client_id`,

@@ -4,7 +4,7 @@ import { DateTime } from 'luxon';
 import { z } from 'zod';
 import type { Deps } from '../app.js';
 import { authenticate, requireScope } from '../auth.js';
-import { availableSlots } from '../availability.js';
+import { availableSlots, MAX_SLOTS, TooManySlotsError } from '../availability.js';
 import { ProblemError } from '../problem.js';
 import { loadSchedule } from '../schedule.js';
 
@@ -61,8 +61,18 @@ export function availabilityRoutes({ db }: Deps): FastifyPluginAsync {
         if (!recurso.active) return { data: [] };
 
         const agenda = await loadSchedule(db, request.client.id, recurso, from, to);
-        const data = availableSlots(agenda, from, to, duration);
-        return { data };
+        try {
+          return { data: availableSlots(agenda, from, to, duration) };
+        } catch (erro) {
+          if (erro instanceof TooManySlotsError) {
+            throw new ProblemError(
+              422,
+              'window_too_large',
+              `A janela tem mais de ${MAX_SLOTS} horários livres. Consulte um período menor ou uma duração maior.`,
+            );
+          }
+          throw erro;
+        }
       },
     );
   };

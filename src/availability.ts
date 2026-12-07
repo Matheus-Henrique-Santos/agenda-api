@@ -18,6 +18,15 @@ export interface Schedule {
   busy: Array<{ start: DateTime; end: DateTime }>;
 }
 
+/** Teto de horários por consulta: protege a API de janelas longas com grade fina (62 dias × 5 min). */
+export const MAX_SLOTS = 5000;
+
+export class TooManySlotsError extends Error {
+  constructor() {
+    super(`mais de ${MAX_SLOTS} horários na janela`);
+  }
+}
+
 export interface Slot {
   starts_at: string;
   ends_at: string;
@@ -80,8 +89,9 @@ export function fitsSchedule(agenda: Schedule, inicio: DateTime, fim: DateTime):
  * Horários livres de `duration` minutos entre from e to. Os inícios seguem a grade do recurso
  * (múltiplos de slotMinutes desde a meia-noite local), cabem inteiros num intervalo do expediente
  * do dia (ou da exceção da data), fora de feriados, e com menos ocupações sobrepostas que a capacidade.
+ * Passar de `maxSlots` horários livres lança TooManySlotsError (a rota responde 422 window_too_large).
  */
-export function availableSlots(agenda: Schedule, from: DateTime, to: DateTime, duration: number): Slot[] {
+export function availableSlots(agenda: Schedule, from: DateTime, to: DateTime, duration: number, maxSlots = MAX_SLOTS): Slot[] {
   const zona = agenda.timezone;
   const slots: Slot[] = [];
   let dia = from.setZone(zona).startOf('day');
@@ -100,6 +110,7 @@ export function availableSlots(agenda: Schedule, from: DateTime, to: DateTime, d
         const fim = inicio.plus({ minutes: duration });
         if (inicio < from || fim > to) continue;
         if (maxConcurrent(agenda.busy, inicio, fim) >= agenda.capacity) continue;
+        if (slots.length >= maxSlots) throw new TooManySlotsError();
         slots.push({
           starts_at: inicio.toISO({ suppressMilliseconds: true })!,
           ends_at: fim.toISO({ suppressMilliseconds: true })!,

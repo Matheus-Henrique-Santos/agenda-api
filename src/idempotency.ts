@@ -90,3 +90,22 @@ export async function runIdempotent<T>(
     tx.release();
   }
 }
+
+/**
+ * Apaga as Idempotency-Key com mais de `ttlHoras` (a garantia de repetição vale por esse tempo) em lotes
+ * curtos, para não segurar a tabela, até não sobrar nenhuma vencida. Devolve quantas apagou.
+ */
+export async function sweepIdempotencyKeys(db: Db, ttlHoras = 24, lote = 1000): Promise<number> {
+  let total = 0;
+  for (;;) {
+    const { rowCount } = await db.query(
+      `DELETE FROM idempotency_keys
+        WHERE ctid IN (SELECT ctid FROM idempotency_keys
+                        WHERE created_at < now() - make_interval(hours => $1)
+                        LIMIT $2)`,
+      [ttlHoras, lote],
+    );
+    total += rowCount ?? 0;
+    if ((rowCount ?? 0) < lote) return total;
+  }
+}
