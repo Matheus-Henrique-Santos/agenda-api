@@ -1,0 +1,41 @@
+name: agenda-api
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: agenda
+      POSTGRES_USER: agenda
+      POSTGRES_PASSWORD: agenda
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agenda -d agenda"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: .
+    image: agenda-api:dev
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PORT: "8110"
+      APP_ENV: ${APP_ENV:-local}
+      DEV_SEED: ${DEV_SEED:-true}
+      AUTO_MIGRATE: "true"
+      DATABASE_URL: postgres://agenda:agenda@db:5432/agenda
+    ports:
+      - "127.0.0.1:${APP_PORT:-8110}:8110"
+    healthcheck:
+      test: ["CMD", "node", "dist/cli.js", "healthcheck"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  db:
