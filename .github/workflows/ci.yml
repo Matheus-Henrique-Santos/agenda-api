@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**", "fix/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Tipos e testes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Tipos (tsc strict)
+        run: npm run typecheck
+      - name: Build
+        run: npm run build
+      - name: Testes (unitários + integração com Testcontainers/PostgreSQL 17)
+        run: npm test
+      - name: Auditoria de dependências de produção
+        run: npm audit --omit=dev --audit-level=high
+
+  dev-scripts:
+    name: Dev scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: ShellCheck
+        run: shellcheck dev.sh
+      - name: Parser e PSScriptAnalyzer do dev.ps1
+        shell: pwsh
+        run: |
+          $erros = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/dev.ps1", [ref]$null, [ref]$erros) | Out-Null
+          if ($erros) { $erros; exit 1 }
+          Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
+          $achados = Invoke-ScriptAnalyzer -Path ./dev.ps1 -Severity Error
+          if ($achados) { $achados | Format-Table -AutoSize; exit 1 }
+      - name: Pester (sondagens seguras no Windows PowerShell 5.1)
+        shell: pwsh
+        run: |
+          if (-not (Get-Module -ListAvailable Pester | Where-Object Version -ge '5.0.0')) {
+            Install-Module Pester -MinimumVersion 5.0.0 -Scope CurrentUser -Force -SkipPublisherCheck
+          }
+          Import-Module Pester -MinimumVersion 5.0.0
+          Invoke-Pester -Path ./tests/dev.Tests.ps1 -CI
+
+  smoke:
+    name: Smoke (./dev.sh como no PC)
+    runs-on: ubuntu-latest
+    needs: [test, dev-scripts]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Sobe com ./dev.sh (build da imagem + PostgreSQL)
+        run: ./dev.sh up
+      - name: Chave dev, chave criada pela CLI e recusa sem chave
+        run: |
+          set -euo pipefail
+          curl -fsS localhost:8110/health | jq -e '.database == "up"'
+          curl -fsS localhost:8110/v1/me -H 'Authorization: Bearer ag_dev_matheus_123' | tee me.json
+          jq -e '.name == "Matheus" and (.scopes | index("admin"))' me.json
+          test "$(curl -s -o err.json -w '%{http_code}' localhost:8110/v1/me)" = 401
+          jq -e '.code == "unauthorized" and .error.code == "unauthorized"' err.json
+          chave=$(docker compose exec -T api node dist/cli.js create-client --name Torque --scopes resources:read | tail -n 1)
+          curl -fsS localhost:8110/v1/me -H "Authorization: Bearer $chave" | jq -e '.name == "Torque" and .scopes == ["resources:read"]'
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8110/v1/resources -H "Authorization: Bearer $chave" -H 'content-type: application/json' -d '{"name":"x"}')" = 403
+          ./dev.sh status
+      - name: Recurso com Idempotency-Key, expediente e exceção (contrato dos adaptadores)
+        run: |
+          set -euo pipefail
+          H='Authorization: Bearer ag_dev_matheus_123'
+          J='content-type: application/json'
+          corpo='{"name":"Box 1","external_ref":"torque:workshop:1:bay:1"}'
+          test "$(curl -s -o r1.json -w '%{http_code}' localhost:8110/v1/resources -H "$H" -H "$J" -H 'Idempotency-Key: torque-1-bay-1' -d "$corpo")" = 201
+          test "$(curl -s -o r2.json -w '%{http_code}' localhost:8110/v1/resources -H "$H" -H "$J" -H 'Idempotency-Key: torque-1-bay-1' -d "$corpo")" = 200
+          test "$(jq -r .id r1.json)" = "$(jq -r .id r2.json)"
+          id=$(jq -r .id r1.json)
+          curl -fsS "localhost:8110/v1/resources?external_ref=torque:workshop:1:bay:1" -H "$H" | jq -e --arg id "$id" '.data[0].id == $id'
+          curl -fsS -X PUT "localhost:8110/v1/resources/$id/hours" -H "$H" -H "$J" \
+            -d '{"hours":[{"weekday":1,"start":"08:00","end":"12:00"},{"weekday":1,"start":"13:00","end":"18:00"}]}' | jq -e '.hours | length == 2'
+          test "$(curl -s -o err.json -w '%{http_code}' -X PUT "localhost:8110/v1/resources/$id/hours" -H "$H" -H "$J" \
+            -d '{"hours":[{"weekday":1,"start":"08:00","end":"12:00"},{"weekday":1,"start":"11:00","end":"14:00"}]}')" = 422
+          jq -e '.code == "overlapping_intervals" and .error.code == "overlapping_intervals"' err.json
+          test "$(curl -s -o /dev/null -w '%{http_code}' "localhost:8110/v1/resources/$id/exceptions" -H "$H" -H "$J" -d '{"date":"2026-12-24","closed":true}')" = 201
+          test "$(curl -s -o err.json -w '%{http_code}' "localhost:8110/v1/resources/$id/exceptions" -H "$H" -H "$J" -d '{"date":"2026-12-24","closed":true}')" = 409
+      - name: Reinício mantém o seed idempotente
+        run: |
+          docker compose restart api
+          docker compose up -d --wait
+          test "$(docker compose exec -T db psql -U agenda -d agenda -tAc "select count(*) from api_clients where name = 'Matheus'")" = 1
+      - name: Recusa DEV_SEED em produção
+        run: |
+          if docker compose run --rm -e APP_ENV=production -e DEV_SEED=true api serve > out.txt 2>&1; then echo "deveria recusar"; exit 1; fi
+          grep -q "DEV_SEED=true é recusado" out.txt || { cat out.txt; exit 1; }
+      - name: Recusa porta ocupada por outro processo
+        run: |
+          ./dev.sh down
+          python3 -m http.server 8110 --bind 127.0.0.1 >/dev/null 2>&1 &
+          sleep 1
+          if ./dev.sh up 2> err.txt; then echo "deveria recusar"; exit 1; fi
+          grep -q "porta 8110 em uso" err.txt
+      - name: Logs em caso de falha
+        if: failure()
+        run: docker compose logs --tail=300
