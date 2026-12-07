@@ -18,6 +18,7 @@ const esquema = z.object({
     .optional()
     .transform((v) => (v === undefined ? undefined : v === 'true' || v === '1')),
   WEBHOOKS_POLL_MS: z.coerce.number().int().min(100).max(60_000).default(1000),
+  REMINDERS_POLL_MS: z.coerce.number().int().min(1000).max(600_000).default(30_000),
 });
 
 export type Config = z.infer<typeof esquema>;

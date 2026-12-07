@@ -17,7 +17,7 @@ interface ResourceRow extends ScheduledResource {
   active: boolean;
 }
 
-interface BookingRow {
+export interface BookingRow {
   id: string;
   resource_id: string;
   starts_at: Date;
@@ -35,7 +35,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const MAX_BOOKING_HOURS = 24;
 const METADATA_MAX_BYTES = 4096;
 
-const SELECT_BOOKING = `SELECT b.id, b.resource_id, b.starts_at, b.ends_at, b.status, b.external_ref, b.metadata,
+export const SELECT_BOOKING = `SELECT b.id, b.resource_id, b.starts_at, b.ends_at, b.status, b.external_ref, b.metadata,
   b.cancelled_at, b.created_at, b.updated_at, r.timezone
   FROM bookings b JOIN resources r ON r.id = b.resource_id`;
 

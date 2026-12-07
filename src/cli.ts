@@ -5,6 +5,7 @@ import { createClient, seedDevClient } from './clients.js';
 import { loadConfig } from './config.js';
 import { createPool, migrate } from './db.js';
 import { DEV_KEY, parseScopes } from './keys.js';
+import { startReminderLoop } from './reminders.js';
 import { startDeliveryLoop } from './webhooks.js';
 
 async function serve(): Promise<void> {
@@ -17,8 +18,10 @@ async function serve(): Promise<void> {
   }
   const app = await buildApp({ config, db }, { logger: true });
   const pararEntregas = startDeliveryLoop({ db, config }, config.WEBHOOKS_POLL_MS, (m, e) => app.log.error({ err: e }, m));
+  const pararLembretes = startReminderLoop(db, config.REMINDERS_POLL_MS, (m, e) => app.log.error({ err: e }, m));
   const encerrar = async () => {
     await app.close();
+    await pararLembretes();
     await pararEntregas();
     await db.end();
     process.exit(0);
