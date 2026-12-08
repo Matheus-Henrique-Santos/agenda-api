@@ -96,6 +96,23 @@ describe('OpenAPI', () => {
     expect(spec.paths['/health']!['get']!.security).toEqual([]);
     expect(spec.paths).not.toHaveProperty(['/openapi.json']);
 
+    // Toda operação /v1 documenta o corpo de sucesso (204 não tem corpo).
+    const semSchema: string[] = [];
+    for (const [caminho, operacoes] of Object.entries(spec.paths)) {
+      if (!caminho.startsWith('/v1/')) continue;
+      for (const [metodo, op] of Object.entries(operacoes)) {
+        const sucessos = Object.entries(op.responses).filter(([status]) => status.startsWith('2'));
+        if (sucessos.length === 0) semSchema.push(`${metodo} ${caminho}: sem 2xx`);
+        for (const [status, resposta] of sucessos) {
+          const conteudo = (resposta as { content?: Record<string, { schema?: unknown }> }).content;
+          if (status !== '204' && !conteudo?.['application/json']?.schema) semSchema.push(`${metodo} ${caminho} ${status}`);
+        }
+      }
+    }
+    expect(semSchema).toEqual([]);
+    const reserva = (reservar.responses['201'] as { content: Record<string, { schema: { properties: Record<string, unknown> } }> }).content['application/json']!.schema;
+    expect(Object.keys(reserva.properties)).toEqual(expect.arrayContaining(['id', 'resource_id', 'starts_at', 'ends_at', 'status']));
+
     const docs = await app.inject({ method: 'GET', url: '/docs/' });
     expect(docs.statusCode).toBe(200);
     expect(docs.headers['content-type']).toContain('text/html');

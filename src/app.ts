@@ -5,6 +5,7 @@ import { jsonSchemaTransform, serializerCompiler, validatorCompiler, type ZodTyp
 import type { Config } from './config.js';
 import type { Db } from './db.js';
 import { DEV_KEY } from './keys.js';
+import { RESPOSTAS, respostaOpenApi } from './openapi-responses.js';
 import { ProblemError, sendProblem } from './problem.js';
 import { availabilityRoutes } from './routes/availability.js';
 import { bookingsRoutes } from './routes/bookings.js';
@@ -85,21 +86,6 @@ const TAGS: Array<[prefixo: string, tag: string]> = [
   ['/v1/me', 'Conta'],
 ];
 
-const SUCESSO: Record<string, Record<string, string>> = {
-  'POST /v1/resources': { 201: 'Recurso criado', 200: 'Repetição com a mesma Idempotency-Key (header Idempotent-Replayed: true)' },
-  'DELETE /v1/resources/:id': { 204: 'Recurso desativado' },
-  'PUT /v1/resources/:id/hours': { 200: 'Expediente semanal substituído' },
-  'POST /v1/resources/:id/exceptions': { 201: 'Exceção criada (dia fechado ou horário especial)' },
-  'DELETE /v1/resources/:id/exceptions/:exceptionId': { 204: 'Exceção removida' },
-  'POST /v1/holidays': { 201: 'Feriado do cliente criado' },
-  'DELETE /v1/holidays/:id': { 204: 'Feriado removido' },
-  'POST /v1/bookings': { 201: 'Reserva confirmada', 200: 'Repetição com a mesma Idempotency-Key (header Idempotent-Replayed: true)' },
-  'PATCH /v1/bookings/:id': { 200: 'Reserva movida' },
-  'POST /v1/bookings/:id/cancel': { 200: 'Reserva cancelada (idempotente: cancelar de novo devolve 200)' },
-  'POST /v1/webhooks': { 201: 'Webhook criado (secret whsec_ só nesta resposta)' },
-  'DELETE /v1/webhooks/:id': { 204: 'Webhook desativado' },
-};
-
 const ERROS: Record<string, string> = {
   400: 'Requisição inválida (`invalid_request`, com `errors` por campo)',
   401: 'Sem chave ou chave inválida (`unauthorized`)',
@@ -156,11 +142,10 @@ async function registerOpenApi(app: FastifyInstance): Promise<void> {
       if (url === '/health') {
         schema['security'] = [];
       } else if (url.startsWith('/v1/') && !schema['response']) {
-        const sucesso = SUCESSO[`${metodo} ${url}`] ?? { 200: 'OK' };
+        // Rota nova sem entrada em RESPOSTAS cai no 200 genérico; o teste de contrato acusa.
+        const sucesso = RESPOSTAS[`${metodo} ${url}`] ?? { 200: { description: 'OK' } };
         const respostas: Record<string, unknown> = {};
-        for (const [status, descricao] of Object.entries(sucesso)) {
-          respostas[status] = status === '204' ? { description: descricao, type: 'null' } : { description: descricao, type: 'object' };
-        }
+        for (const [status, resposta] of Object.entries(sucesso)) respostas[status] = respostaOpenApi(resposta);
         for (const [status, descricao] of Object.entries(ERROS)) {
           respostas[status] = { description: descricao, content: { 'application/problem+json': { schema: PROBLEMA } } };
         }

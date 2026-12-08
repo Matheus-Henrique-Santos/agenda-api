@@ -11,6 +11,7 @@ import { DEV_KEY } from '../src/keys.js';
 import { deliverDue, sign } from '../src/webhooks.js';
 import { emitDueReminders } from '../src/reminders.js';
 import { sweepIdempotencyKeys } from '../src/idempotency.js';
+import { vigiarContrato } from './contract.js';
 
 let pg: StartedPostgreSqlContainer;
 let db: Db;
@@ -18,6 +19,7 @@ let app: FastifyInstance;
 let chaveA: string;
 let chaveB: string;
 let soLeitura: string;
+let contrato: Awaited<ReturnType<typeof vigiarContrato>>;
 
 const auth = (chave: string, extra: Record<string, string> = {}) => ({ authorization: `Bearer ${chave}`, ...extra });
 
@@ -35,6 +37,8 @@ beforeAll(async () => {
   db = createPool(pg.getConnectionUri());
   await migrate(db);
   app = await buildApp({ config: loadConfig({ DATABASE_URL: pg.getConnectionUri(), APP_ENV: 'test' }), db });
+  await app.ready();
+  contrato = await vigiarContrato(app);
   chaveA = (await createClient(db, 'Torque', ['resources:read', 'resources:write'])).key;
   chaveB = (await createClient(db, 'ZenFisio', ['resources:read', 'resources:write'])).key;
   soLeitura = (await createClient(db, 'Painel', ['resources:read'])).key;
@@ -837,5 +841,13 @@ describe('manutenção e limites', () => {
     const dia = await consulta('2027-03-02T00:00:00-03:00');
     expect(dia.statusCode).toBe(200);
     expect(dia.json().data).toHaveLength(288);
+  });
+});
+
+describe('contrato OpenAPI', () => {
+  // Último bloco do arquivo: o vitest roda os testes na ordem, então aqui a suíte inteira já passou pelo app.
+  it('toda resposta 2xx JSON da suíte bate com o schema documentado', () => {
+    expect(contrato.violacoes).toEqual([]);
+    expect(contrato.conferidas.size).toBeGreaterThanOrEqual(15);
   });
 });
