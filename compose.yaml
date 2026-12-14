@@ -29,6 +29,11 @@ services:
       DEV_SEED: ${DEV_SEED:-true}
       AUTO_MIGRATE: "true"
       DATABASE_URL: postgres://agenda:agenda@db:5432/agenda
+      HOLIDAY_DRIVER: ${HOLIDAY_DRIVER:-none}
+      CALENDARIO_API_URL: ${CALENDARIO_API_URL:-}
+      CALENDARIO_API_KEY: ${CALENDARIO_API_KEY:-}
+      CALENDARIO_API_TIMEOUT_MS: ${CALENDARIO_API_TIMEOUT_MS:-2000}
+      CALENDARIO_API_CACHE_SECONDS: ${CALENDARIO_API_CACHE_SECONDS:-300}
     extra_hosts:
       # Receptor de webhook rodando no PC (fora de produção): http://host.docker.internal:<porta>
       - "host.docker.internal:host-gateway"

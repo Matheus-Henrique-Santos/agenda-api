@@ -1,6 +1,8 @@
 import { DateTime } from 'luxon';
+import type { FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import type { Schedule } from './availability.js';
+import { closedDatesFrom, type HolidayProvider } from './holiday-provider.js';
 import { isUf } from './holidays.js';
 import { holidaysOf } from './routes/holidays.js';
 import type { Interval } from './time.js';
@@ -14,6 +16,15 @@ export interface ScheduledResource {
   uf: string | null;
   slot_minutes: number;
   closed_on_optional_holidays: boolean;
+  holiday_calendar: string | null;
+}
+
+export interface ScheduleOptions {
+  /** Reserva que está sendo movida: não conta como ocupação. */
+  excludeBooking?: string;
+  holidays?: HolidayProvider | null;
+  /** Chamado quando o calendario-api falha e a agenda cai nos feriados embutidos (fail-open). */
+  onHolidayFallback?: (erro: unknown, contexto: { resource_id: string; calendar: string; year: number }) => void;
 }
 
 /**
@@ -27,7 +38,7 @@ export async function loadSchedule(
   recurso: ScheduledResource,
   from: DateTime,
   to: DateTime,
-  excludeBooking?: string,
+  { excludeBooking, holidays, onHolidayFallback }: ScheduleOptions = {},
 ): Promise<Schedule> {
   const zona = recurso.timezone;
   const inicioLocal = from.setZone(zona);
@@ -53,7 +64,15 @@ export async function loadSchedule(
   const fechados = new Set<string>();
   const uf = recurso.uf && isUf(recurso.uf) ? recurso.uf : null;
   for (let ano = inicioLocal.year; ano <= fimLocal.year; ano++) {
-    for (const f of await holidaysOf(db, clientId, ano, uf)) {
+    const embutidos = await holidaysOf(db, clientId, ano, uf);
+    const remotos = recurso.holiday_calendar && holidays ? await remoteClosed(holidays, recurso, uf, ano, onHolidayFallback) : null;
+    if (remotos) {
+      // O calendário do serviço substitui nacionais e estaduais; os feriados do cliente continuam valendo.
+      for (const data of remotos) fechados.add(data);
+      for (const f of embutidos) if (f.type === 'client') fechados.add(f.date);
+      continue;
+    }
+    for (const f of embutidos) {
       if (f.type !== 'optional' || recurso.closed_on_optional_holidays) fechados.add(f.date);
     }
   }
@@ -68,3 +87,26 @@ export async function loadSchedule(
     busy: reservas.rows.map((r) => ({ start: DateTime.fromJSDate(r.starts_at), end: DateTime.fromJSDate(r.ends_at) })),
   };
 }
+
+/** Dias fechados no calendario-api, ou null se ele falhar (a agenda segue com os feriados embutidos). */
+async function remoteClosed(
+  provider: HolidayProvider,
+  recurso: ScheduledResource,
+  uf: string | null,
+  ano: number,
+  onFallback: ScheduleOptions['onHolidayFallback'],
+): Promise<string[] | null> {
+  const calendario = recurso.holiday_calendar!;
+  try {
+    return closedDatesFrom(await provider.holidays(calendario, uf, ano), recurso.closed_on_optional_holidays);
+  } catch (erro) {
+    onFallback?.(erro, { resource_id: recurso.id, calendar: calendario, year: ano });
+    return null;
+  }
+}
+
+/** Log de aviso quando o calendario-api falha: a requisição segue com os feriados embutidos. */
+export const avisoDeFeriados =
+  (request: Pick<FastifyRequest, 'log'>): NonNullable<ScheduleOptions['onHolidayFallback']> =>
+  (erro, contexto) =>
+    request.log.warn({ err: erro, ...contexto }, 'calendario-api indisponível: usando os feriados embutidos');

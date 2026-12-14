@@ -6,6 +6,7 @@ import type { Deps } from '../app.js';
 import { authenticate, requireScope } from '../auth.js';
 import { readIdempotencyKey, runIdempotent } from '../idempotency.js';
 import { ProblemError } from '../problem.js';
+import { HOLIDAY_CALENDAR, HolidayProviderError, type HolidayProvider } from '../holiday-provider.js';
 import { isUf, UFS } from '../holidays.js';
 import { findIntervalProblem, formatClock, isCalendarDate, isIanaTimeZone, parseClock, type Interval } from '../time.js';
 
@@ -18,6 +19,7 @@ interface ResourceRow {
   uf: string | null;
   slot_minutes: number;
   closed_on_optional_holidays: boolean;
+  holiday_calendar: string | null;
   reminder_offsets: number[];
   active: boolean;
   created_at: Date;
@@ -36,7 +38,7 @@ interface ExceptionRow {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const COLUNAS =
-  'id, name, external_ref, capacity, timezone, uf, slot_minutes, closed_on_optional_holidays, reminder_offsets, active, created_at, updated_at';
+  'id, name, external_ref, capacity, timezone, uf, slot_minutes, closed_on_optional_holidays, holiday_calendar, reminder_offsets, active, created_at, updated_at';
 
 export const presentResource = (r: ResourceRow) => ({
   id: r.id,
@@ -47,6 +49,7 @@ export const presentResource = (r: ResourceRow) => ({
   uf: r.uf,
   slot_minutes: r.slot_minutes,
   closed_on_optional_holidays: r.closed_on_optional_holidays,
+  holiday_calendar: r.holiday_calendar,
   reminder_offsets: r.reminder_offsets,
   active: r.active,
   created_at: r.created_at.toISOString(),
@@ -79,6 +82,31 @@ const lembretes = z
   .max(5)
   .transform((l) => [...new Set(l)].sort((a, b) => b - a));
 const intervalo = z.object({ start: hora, end: hora }).strict();
+const calendarioFeriados = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .regex(HOLIDAY_CALENDAR, 'use national, banking ou ca:<id do calendário próprio no calendario-api>');
+
+/**
+ * holiday_calendar só faz sentido com o driver calendario-api ligado; calendário próprio (ca:<id>)
+ * precisa existir lá — senão o recurso ficaria caindo nos feriados embutidos sem ninguém perceber.
+ */
+async function assertHolidayCalendar(provider: HolidayProvider | null | undefined, calendario: string | null | undefined): Promise<void> {
+  if (!calendario) return;
+  if (!provider) {
+    throw new ProblemError(422, 'holiday_driver_disabled', 'holiday_calendar exige HOLIDAY_DRIVER=calendario-api nesta instalação.');
+  }
+  if (!calendario.startsWith('ca:')) return;
+  try {
+    await provider.holidays(calendario, null, new Date().getUTCFullYear());
+  } catch (erro) {
+    if (erro instanceof HolidayProviderError && erro.notFound) {
+      throw new ProblemError(422, 'holiday_calendar_not_found', `O calendário ${calendario} não existe no calendario-api.`);
+    }
+    throw new ProblemError(503, 'holiday_provider_unavailable', 'Não foi possível conferir o calendário no calendario-api. Tente de novo.');
+  }
+}
 
 const toInterval = (i: { start: string; end: string }): Interval => ({ start: parseClock(i.start)!, end: parseClock(i.end)! });
 
@@ -109,7 +137,7 @@ function isUniqueViolation(erro: unknown, constraint: string): boolean {
   return e.code === '23505' && e.constraint === constraint;
 }
 
-export function resourcesRoutes({ db }: Deps): FastifyPluginAsync {
+export function resourcesRoutes({ db, holidays }: Deps): FastifyPluginAsync {
   /** Recurso do cliente (404 se não existe, é de outro cliente ou o id nem é UUID). */
   async function owned(executor: Pick<pg.PoolClient, 'query'>, clientId: string, id: string, lock = false): Promise<ResourceRow> {
     if (!UUID.test(id)) throw resourceNotFound();
@@ -162,6 +190,7 @@ export function resourcesRoutes({ db }: Deps): FastifyPluginAsync {
               uf: uf.nullish(),
               slot_minutes: grade.default(15),
               closed_on_optional_holidays: z.boolean().default(false),
+              holiday_calendar: calendarioFeriados.nullish(),
               reminder_offsets: lembretes.default([1440]),
             })
             .strict(),
@@ -169,13 +198,25 @@ export function resourcesRoutes({ db }: Deps): FastifyPluginAsync {
       },
       async (request, reply) => {
         const chave = readIdempotencyKey(request.headers['idempotency-key']);
-        const { name, external_ref, capacity, timezone, slot_minutes, closed_on_optional_holidays, reminder_offsets } = request.body;
+        const { name, external_ref, capacity, timezone, slot_minutes, closed_on_optional_holidays, holiday_calendar, reminder_offsets } = request.body;
+        await assertHolidayCalendar(holidays, holiday_calendar);
         try {
           const resultado = await runIdempotent(db, request.client.id, chave, 'POST /v1/resources', request.body, async (tx) => {
             const { rows } = await tx.query<ResourceRow>(
-              `INSERT INTO resources (client_id, name, external_ref, capacity, timezone, uf, slot_minutes, closed_on_optional_holidays, reminder_offsets)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING ${COLUNAS}`,
-              [request.client.id, name, external_ref ?? null, capacity, timezone, request.body.uf ?? null, slot_minutes, closed_on_optional_holidays, reminder_offsets],
+              `INSERT INTO resources (client_id, name, external_ref, capacity, timezone, uf, slot_minutes, closed_on_optional_holidays, reminder_offsets, holiday_calendar)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING ${COLUNAS}`,
+              [
+                request.client.id,
+                name,
+                external_ref ?? null,
+                capacity,
+                timezone,
+                request.body.uf ?? null,
+                slot_minutes,
+                closed_on_optional_holidays,
+                reminder_offsets,
+                holiday_calendar ?? null,
+              ],
             );
             return { status: 201, body: presentResource(rows[0]!) };
           });
@@ -240,6 +281,7 @@ export function resourcesRoutes({ db }: Deps): FastifyPluginAsync {
               uf: uf.nullable().optional(),
               slot_minutes: grade.optional(),
               closed_on_optional_holidays: z.boolean().optional(),
+              holiday_calendar: calendarioFeriados.nullable().optional(),
               reminder_offsets: lembretes.optional(),
               active: z.boolean().optional(),
             })
@@ -250,10 +292,12 @@ export function resourcesRoutes({ db }: Deps): FastifyPluginAsync {
       async (request) => {
         const atual = await owned(db, request.client.id, request.params.id);
         const b = request.body;
+        if (b.holiday_calendar !== undefined && b.holiday_calendar !== atual.holiday_calendar) await assertHolidayCalendar(holidays, b.holiday_calendar);
         try {
           const { rows } = await db.query<ResourceRow>(
             `UPDATE resources SET name = $3, external_ref = $4, capacity = $5, timezone = $6, active = $7,
-                    uf = $8, slot_minutes = $9, closed_on_optional_holidays = $10, reminder_offsets = $11, updated_at = now()
+                    uf = $8, slot_minutes = $9, closed_on_optional_holidays = $10, reminder_offsets = $11,
+                    holiday_calendar = $12, updated_at = now()
              WHERE id = $1 AND client_id = $2 RETURNING ${COLUNAS}`,
             [
               atual.id,
@@ -267,6 +311,7 @@ export function resourcesRoutes({ db }: Deps): FastifyPluginAsync {
               b.slot_minutes ?? atual.slot_minutes,
               b.closed_on_optional_holidays ?? atual.closed_on_optional_holidays,
               b.reminder_offsets ?? atual.reminder_offsets,
+              b.holiday_calendar === undefined ? atual.holiday_calendar : b.holiday_calendar,
             ],
           );
           return presentResource(rows[0]!);

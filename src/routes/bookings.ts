@@ -8,7 +8,7 @@ import { authenticate, requireScope } from '../auth.js';
 import { fitsSchedule, maxConcurrent } from '../availability.js';
 import { readIdempotencyKey, runIdempotent } from '../idempotency.js';
 import { ProblemError } from '../problem.js';
-import { loadSchedule, type ScheduledResource } from '../schedule.js';
+import { avisoDeFeriados, loadSchedule, type ScheduledResource, type ScheduleOptions } from '../schedule.js';
 import { enqueueEvent } from '../webhooks.js';
 
 type Executor = Pick<pg.PoolClient, 'query'>;
@@ -90,7 +90,7 @@ const cursorPara = (b: BookingRow) => Buffer.from(`${b.starts_at.toISOString()}|
 async function resourceOf(tx: Executor, clientId: string, id: string): Promise<ResourceRow> {
   const { rows } = UUID.test(id)
     ? await tx.query<ResourceRow>(
-        `SELECT id, capacity, timezone, uf, slot_minutes, closed_on_optional_holidays, active
+        `SELECT id, capacity, timezone, uf, slot_minutes, closed_on_optional_holidays, holiday_calendar, active
          FROM resources WHERE id = $1 AND client_id = $2`,
         [id, clientId],
       )
@@ -144,10 +144,10 @@ async function assertBookable(
   recurso: ResourceRow,
   inicio: DateTime,
   fim: DateTime,
-  excluir?: string,
+  opcoes: ScheduleOptions,
 ): Promise<void> {
   if (!recurso.active) throw new ProblemError(422, 'resource_inactive', 'O recurso está desativado e não aceita reservas.');
-  const agenda = await loadSchedule(tx, clientId, recurso, inicio, fim, excluir);
+  const agenda = await loadSchedule(tx, clientId, recurso, inicio, fim, opcoes);
   if (!fitsSchedule(agenda, inicio, fim)) {
     throw new ProblemError(422, 'outside_hours', 'O horário está fora do expediente do recurso (ou cai em feriado ou dia fechado).');
   }
@@ -156,7 +156,7 @@ async function assertBookable(
   }
 }
 
-export function bookingsRoutes({ db }: Deps): FastifyPluginAsync {
+export function bookingsRoutes({ db, holidays }: Deps): FastifyPluginAsync {
   const enviar = (reply: FastifyReply, resultado: { status: number; body: unknown; replayed: boolean }) => {
     if (resultado.replayed) reply.header('idempotent-replayed', 'true');
     return reply.code(resultado.status).send(resultado.body);
@@ -216,7 +216,7 @@ export function bookingsRoutes({ db }: Deps): FastifyPluginAsync {
         const resultado = await runIdempotent(db, clientId, chave, 'POST /v1/bookings', request.body, async (tx) => {
           assertNotPast(inicio);
           const recurso = await lockedResourceOf(tx, clientId, resource_id);
-          await assertBookable(tx, clientId, recurso, inicio, fim);
+          await assertBookable(tx, clientId, recurso, inicio, fim, { holidays, onHolidayFallback: avisoDeFeriados(request) });
           const { rows } = await tx.query<{ id: string }>(
             `INSERT INTO bookings (client_id, resource_id, starts_at, ends_at, external_ref, metadata)
              VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
@@ -319,7 +319,7 @@ export function bookingsRoutes({ db }: Deps): FastifyPluginAsync {
             // Mover segue as regras de uma reserva nova; ela mesma não conta como ocupação.
             assertNotPast(inicio);
             const recurso = await lockedResourceOf(tx, clientId, destino);
-            await assertBookable(tx, clientId, recurso, inicio, fim, atual.id);
+            await assertBookable(tx, clientId, recurso, inicio, fim, { excludeBooking: atual.id, holidays, onHolidayFallback: avisoDeFeriados(request) });
           }
           await tx.query(
             `UPDATE bookings SET resource_id = $2, starts_at = $3, ends_at = $4,

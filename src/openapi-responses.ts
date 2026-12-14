@@ -23,6 +23,7 @@ export const Recurso = z.strictObject({
   uf: z.string().nullable(),
   slot_minutes: z.number().int(),
   closed_on_optional_holidays: z.boolean(),
+  holiday_calendar: z.string().nullable().describe('national, banking ou ca:<id> no calendario-api; null = feriados embutidos'),
   reminder_offsets: z.array(z.number().int()).describe('Antecedências do lembrete, em minutos'),
   active: z.boolean(),
   created_at: instante,

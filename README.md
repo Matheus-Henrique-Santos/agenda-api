@@ -76,7 +76,7 @@ Autenticação: `Authorization: Bearer ag_…`. JSON em snake_case. Escopos: `re
 |---|---|---|
 | `GET` | `/health` | Saúde (PostgreSQL), sem chave |
 | `GET` | `/v1/me` | Cliente da chave e escopos |
-| `POST` | `/v1/resources` | Cria recurso `{name, external_ref?, capacity?=1, timezone?=America/Sao_Paulo, uf?, slot_minutes?=15, closed_on_optional_holidays?=false, reminder_offsets?=[1440]}` → **201** `{id, …}` |
+| `POST` | `/v1/resources` | Cria recurso `{name, external_ref?, capacity?=1, timezone?=America/Sao_Paulo, uf?, slot_minutes?=15, closed_on_optional_holidays?=false, holiday_calendar?=null, reminder_offsets?=[1440]}` → **201** `{id, …}` |
 | `GET` | `/v1/resources` | Lista paginada (`?external_ref=`, `?active=`, `?limit=1..100`, `?cursor=`) → `{data, next_cursor}` |
 | `GET` / `PATCH` | `/v1/resources/{id}` | Lê / altera só os campos enviados |
 | `DELETE` | `/v1/resources/{id}` | Desativa (não apaga) → 204 |
@@ -101,6 +101,20 @@ Autenticação: `Authorization: Bearer ag_…`. JSON em snake_case. Escopos: `re
 - **Pontos facultativos** (Carnaval segunda e terça, Corpus Christi) só fecham o recurso com `closed_on_optional_holidays: true`.
 - **Estaduais**: datas fixas da UF do recurso (`uf`). Os móveis vêm da Páscoa (algoritmo de Meeus), sem tabela por ano.
 - **Do cliente**: valem para todos os recursos dele (feriado municipal, recesso).
+- **Calendário do calendario-api** (serviço de feriados e dias úteis; opcional, por recurso): com `HOLIDAY_DRIVER=calendario-api`, o recurso pode ter `holiday_calendar`:
+  - `national` — feriados por lei, com estaduais da `uf` do recurso (inclui móveis estaduais como a terça de Carnaval do RJ);
+  - `banking` — calendário ANBIMA/B3: Carnaval (segunda e terça) e Corpus Christi **fecham** (para caixa, tesouraria, atendimento bancário);
+  - `ca:<id>` — calendário próprio criado no calendario-api (feriado municipal, recesso da empresa, "abre no Carnaval"); precisa existir lá (senão **422** `holiday_calendar_not_found`).
+
+  Com calendário, os nacionais/estaduais embutidos dão lugar aos do serviço; os feriados do cliente daqui continuam valendo e `closed_on_optional_holidays` continua fechando os pontos facultativos. `null` (padrão) = comportamento de sempre. Sem o driver, `holiday_calendar` é recusado (**422** `holiday_driver_disabled`).
+  As respostas do serviço ficam em cache por `CALENDARIO_API_CACHE_SECONDS` (padrão 300) e depois são revalidadas com `If-None-Match` (ETag). **Se o calendario-api cair** (timeout `CALENDARIO_API_TIMEOUT_MS`, padrão 2000), a agenda segue com os feriados embutidos e registra um aviso no log (*fail-open*: melhor abrir num feriado bancário do que parar as reservas). Vale só para recursos **com expediente**: sem expediente, feriado não fecha (ver Reservas).
+
+  ```bash
+  # .env da agenda (no compose, o calendario-api do ./dev.sh dele fica em host.docker.internal:8150)
+  HOLIDAY_DRIVER=calendario-api
+  CALENDARIO_API_URL=http://host.docker.internal:8150
+  CALENDARIO_API_KEY=ca_dev_matheus_123
+  ```
 - `availability`: `from` e `to` são instantes ISO-8601 com fuso (ex.: `2027-05-24T00:00:00-03:00`), no máximo 62 dias; `duration` em minutos (5–1440). Os inícios seguem a grade do recurso (`slot_minutes`, contada da meia-noite local), cabem inteiros num intervalo do expediente do dia (ou da exceção da data) e respeitam a capacidade.
 
 ### Reservas
@@ -161,6 +175,8 @@ Todo erro é `application/problem+json`:
 | 422 | `insecure_webhook_url`, `webhook_url_not_allowed` | Webhook em produção sem https ou apontando para rede privada |
 | 422 | `outside_hours`, `resource_inactive` | Reserva fora do expediente/feriado/dia fechado, ou recurso desativado |
 | 422 | `booking_in_past` | Criar ou mover para um horário que começou há mais de 5 minutos |
+| 422 | `holiday_driver_disabled`, `holiday_calendar_not_found` | `holiday_calendar` sem `HOLIDAY_DRIVER=calendario-api`, ou calendário próprio que não existe no serviço |
+| 503 | `holiday_provider_unavailable` | Não deu para conferir o `ca:<id>` no calendario-api ao criar/alterar o recurso |
 
 ## Imagem Docker
 
@@ -193,6 +209,7 @@ O CI roda tipos, testes, auditoria, ShellCheck/PSScriptAnalyzer/Pester dos scrip
 - [x] E1 — OpenAPI 3.1 + Swagger UI (`/docs`)
 - [x] E2a — SDK TypeScript sem dependências ([sdk/typescript](sdk/typescript/README.md)) com `verifyWebhook`
 - [x] E2b — pacote Laravel 12/13 ([sdk/laravel](sdk/laravel/README.md)): cliente com retentativa segura e middleware `agenda.webhook`
+- [x] F — `holiday_calendar` por recurso via calendario-api (national, banking ANBIMA, calendário próprio), cache por ETag e fail-open
 
 ## Licença
 

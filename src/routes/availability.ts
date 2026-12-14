@@ -6,7 +6,7 @@ import type { Deps } from '../app.js';
 import { authenticate, requireScope } from '../auth.js';
 import { availableSlots, MAX_SLOTS, TooManySlotsError } from '../availability.js';
 import { ProblemError } from '../problem.js';
-import { loadSchedule } from '../schedule.js';
+import { avisoDeFeriados, loadSchedule } from '../schedule.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const MAX_RANGE_DAYS = 62;
@@ -18,10 +18,11 @@ interface ResourceRow {
   uf: string | null;
   slot_minutes: number;
   closed_on_optional_holidays: boolean;
+  holiday_calendar: string | null;
   active: boolean;
 }
 
-export function availabilityRoutes({ db }: Deps): FastifyPluginAsync {
+export function availabilityRoutes({ db, holidays }: Deps): FastifyPluginAsync {
   return async (instancia) => {
     const app = instancia.withTypeProvider<ZodTypeProvider>();
     app.addHook('onRequest', authenticate(db));
@@ -51,7 +52,7 @@ export function availabilityRoutes({ db }: Deps): FastifyPluginAsync {
         }
         const { rows } = UUID.test(resource)
           ? await db.query<ResourceRow>(
-              `SELECT id, capacity, timezone, uf, slot_minutes, closed_on_optional_holidays, active
+              `SELECT id, capacity, timezone, uf, slot_minutes, closed_on_optional_holidays, holiday_calendar, active
                FROM resources WHERE id = $1 AND client_id = $2`,
               [resource, request.client.id],
             )
@@ -60,7 +61,7 @@ export function availabilityRoutes({ db }: Deps): FastifyPluginAsync {
         if (!recurso) throw new ProblemError(404, 'resource_not_found', 'Recurso não encontrado.');
         if (!recurso.active) return { data: [] };
 
-        const agenda = await loadSchedule(db, request.client.id, recurso, from, to);
+        const agenda = await loadSchedule(db, request.client.id, recurso, from, to, { holidays, onHolidayFallback: avisoDeFeriados(request) });
         try {
           return { data: availableSlots(agenda, from, to, duration) };
         } catch (erro) {

@@ -12,6 +12,8 @@ export interface Resource {
   uf: string | null;
   slot_minutes: number;
   closed_on_optional_holidays: boolean;
+  /** `national`, `banking` ou `ca:<id>` no calendario-api (HOLIDAY_DRIVER=calendario-api); null = feriados embutidos. */
+  holiday_calendar: string | null;
   reminder_offsets: number[];
   active: boolean;
   created_at: string;
@@ -26,6 +28,7 @@ export interface ResourceInput {
   uf?: string | null;
   slot_minutes?: number;
   closed_on_optional_holidays?: boolean;
+  holiday_calendar?: 'national' | 'banking' | `ca:${string}` | null;
   reminder_offsets?: number[];
 }
 
