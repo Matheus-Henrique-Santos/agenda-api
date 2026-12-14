@@ -12,6 +12,7 @@ import { deliverDue, sign } from '../src/webhooks.js';
 import { emitDueReminders } from '../src/reminders.js';
 import { sweepIdempotencyKeys } from '../src/idempotency.js';
 import { vigiarContrato } from './contract.js';
+import { HolidayProviderError, type HolidayProvider, type RemoteHoliday } from '../src/holiday-provider.js';
 
 let pg: StartedPostgreSqlContainer;
 let db: Db;
@@ -841,6 +842,126 @@ describe('manutenção e limites', () => {
     const dia = await consulta('2027-03-02T00:00:00-03:00');
     expect(dia.statusCode).toBe(200);
     expect(dia.json().data).toHaveLength(288);
+  });
+});
+
+describe('holiday_calendar (driver calendario-api)', () => {
+  const PROPRIO = 'ca:0b9c6a5e-3f1d-4c2a-9e8b-7a6d5c4b3a21';
+  const feriado = (date: string, kind: string, closed: boolean): RemoteHoliday => ({ date, name: kind, kind, closed });
+  // Contrato do GET /v1/holidays do calendario-api (o e2e contra o serviço real roda no CI dele).
+  const calendarios: Record<string, RemoteHoliday[]> = {
+    national: [feriado('2027-02-08', 'optional', false), feriado('2027-02-09', 'optional', false), feriado('2027-04-21', 'national', true)],
+    banking: [feriado('2027-02-08', 'banking', true), feriado('2027-02-09', 'banking', true), feriado('2027-04-21', 'national', true)],
+    [PROPRIO]: [feriado('2027-03-10', 'custom_closed', true)],
+  };
+  let falhar = false;
+  const chamadas: Array<{ calendar: string; uf: string | null; year: number }> = [];
+  const fake: HolidayProvider = {
+    name: 'fake',
+    async holidays(calendar, uf, year) {
+      chamadas.push({ calendar, uf, year });
+      if (falhar) throw new HolidayProviderError('fora do ar');
+      const lista = calendarios[calendar];
+      if (!lista) throw new HolidayProviderError('não existe', true);
+      return lista.filter((h) => h.date.startsWith(`${year}-`));
+    },
+  };
+  let appCal: FastifyInstance;
+  let k: string;
+  const pedir = (o: { method: 'GET' | 'POST' | 'PUT' | 'PATCH'; url: string; payload?: Record<string, unknown> }) =>
+    appCal.inject({ ...o, headers: auth(k) });
+  const diasLivres = async (id: string, de: string, ate: string) => {
+    const r = await pedir({ method: 'GET', url: `/v1/availability?resource=${id}&from=${encodeURIComponent(`${de}T00:00:00-03:00`)}&to=${encodeURIComponent(`${ate}T00:00:00-03:00`)}&duration=60` });
+    expect(r.statusCode).toBe(200);
+    return [...new Set((r.json().data as Array<{ starts_at: string }>).map((x) => x.starts_at.slice(0, 10)))];
+  };
+  async function recursoCal(corpo: Record<string, unknown>) {
+    const r = await pedir({ method: 'POST', url: '/v1/resources', payload: { name: 'Caixa', ...corpo } });
+    expect(r.statusCode).toBe(201);
+    const hours = [1, 2, 3, 4, 5].map((weekday) => ({ weekday, start: '09:00', end: '12:00' }));
+    await pedir({ method: 'PUT', url: `/v1/resources/${r.json().id}/hours`, payload: { hours } });
+    return r.json() as { id: string; holiday_calendar: string | null };
+  }
+
+  beforeAll(async () => {
+    appCal = await buildApp({ config: loadConfig({ DATABASE_URL: pg.getConnectionUri(), APP_ENV: 'test' }), db, holidays: fake });
+    await appCal.ready();
+    k = (await createClient(db, 'Banco', ['resources:read', 'resources:write', 'bookings:read', 'bookings:write'])).key;
+  });
+  afterAll(async () => {
+    falhar = false;
+    await appCal?.close();
+  });
+
+  it('sem driver (HOLIDAY_DRIVER=none) recusa holiday_calendar; null continua aceito', async () => {
+    const r = await criarRecurso(chaveA, { name: 'Sem driver', holiday_calendar: 'banking' });
+    expect(r.statusCode).toBe(422);
+    expect(r.json().code).toBe('holiday_driver_disabled');
+    const nulo = await criarRecurso(chaveA, { name: 'Sem driver', holiday_calendar: null });
+    expect(nulo.statusCode).toBe(201);
+    expect(nulo.json().holiday_calendar).toBeNull();
+    expect((await criarRecurso(chaveA, { name: 'X', holiday_calendar: 'bancario' })).statusCode).toBe(400);
+  });
+
+  it('banking fecha a segunda e a terça de Carnaval; national (e sem calendário) deixa abertas', async () => {
+    const banco = await recursoCal({ holiday_calendar: 'BANKING', uf: 'SP' });
+    expect(banco.holiday_calendar).toBe('banking');
+    expect(await diasLivres(banco.id, '2027-02-08', '2027-02-11')).toEqual(['2027-02-10']);
+    expect(chamadas).toContainEqual({ calendar: 'banking', uf: 'SP', year: 2027 });
+    const nacional = await recursoCal({ holiday_calendar: 'national' });
+    expect(await diasLivres(nacional.id, '2027-02-08', '2027-02-11')).toEqual(['2027-02-08', '2027-02-09', '2027-02-10']);
+    // Ponto facultativo do serviço fecha com closed_on_optional_holidays, como nos feriados embutidos.
+    const fechaFacultativo = await recursoCal({ holiday_calendar: 'national', closed_on_optional_holidays: true });
+    expect(await diasLivres(fechaFacultativo.id, '2027-02-08', '2027-02-11')).toEqual(['2027-02-10']);
+    const embutido = await recursoCal({});
+    expect(await diasLivres(embutido.id, '2027-02-08', '2027-02-11')).toEqual(['2027-02-08', '2027-02-09', '2027-02-10']);
+  });
+
+  it('reserva no Carnaval de recurso banking → 422 outside_hours; na quarta de Cinzas passa', async () => {
+    const { id } = await recursoCal({ holiday_calendar: 'banking' });
+    const reservar = (dia: string) =>
+      pedir({ method: 'POST', url: '/v1/bookings', payload: { resource_id: id, starts_at: `${dia}T10:00:00-03:00`, ends_at: `${dia}T11:00:00-03:00` } });
+    const carnaval = await reservar('2027-02-09');
+    expect(carnaval.statusCode).toBe(422);
+    expect(carnaval.json().code).toBe('outside_hours');
+    expect((await reservar('2027-02-10')).statusCode).toBe(201);
+  });
+
+  it('calendário próprio: precisa existir no serviço; feriados do cliente continuam valendo', async () => {
+    const inexistente = await pedir({ method: 'POST', url: '/v1/resources', payload: { name: 'X', holiday_calendar: 'ca:00000000-0000-4000-8000-000000000000' } });
+    expect(inexistente.statusCode).toBe(422);
+    expect(inexistente.json().code).toBe('holiday_calendar_not_found');
+    const { id } = await recursoCal({ holiday_calendar: PROPRIO });
+    expect((await pedir({ method: 'POST', url: '/v1/holidays', payload: { date: '2027-03-11', name: 'Aniversário da cidade' } })).statusCode).toBe(201);
+    expect(await diasLivres(id, '2027-03-08', '2027-03-13')).toEqual(['2027-03-08', '2027-03-09', '2027-03-12']);
+    // Com calendário do serviço, os nacionais/estaduais embutidos não entram (o serviço já os herda na base);
+    // este calendário falso não tem 21/04, então o dia abre.
+    expect(await diasLivres(id, '2027-04-21', '2027-04-22')).toEqual(['2027-04-21']);
+  });
+
+  it('calendario-api fora do ar → fail-open com os feriados embutidos (Tiradentes fecha, Carnaval abre)', async () => {
+    const { id } = await recursoCal({ holiday_calendar: 'banking' });
+    falhar = true;
+    try {
+      expect(await diasLivres(id, '2027-02-08', '2027-02-11')).toEqual(['2027-02-08', '2027-02-09', '2027-02-10']);
+      expect(await diasLivres(id, '2027-04-20', '2027-04-23')).toEqual(['2027-04-20', '2027-04-22']);
+      // Trocar para calendário próprio sem conseguir conferir → 503 (não grava às cegas).
+      const patch = await pedir({ method: 'PATCH', url: `/v1/resources/${id}`, payload: { holiday_calendar: PROPRIO } });
+      expect(patch.statusCode).toBe(503);
+      expect(patch.json().code).toBe('holiday_provider_unavailable');
+    } finally {
+      falhar = false;
+    }
+  });
+
+  it('PATCH troca e limpa o calendário (null volta aos feriados embutidos)', async () => {
+    const { id } = await recursoCal({ holiday_calendar: 'banking' });
+    const limpo = await pedir({ method: 'PATCH', url: `/v1/resources/${id}`, payload: { holiday_calendar: null } });
+    expect(limpo.statusCode).toBe(200);
+    expect(limpo.json().holiday_calendar).toBeNull();
+    expect(await diasLivres(id, '2027-02-08', '2027-02-11')).toEqual(['2027-02-08', '2027-02-09', '2027-02-10']);
+    const proprio = await pedir({ method: 'PATCH', url: `/v1/resources/${id}`, payload: { holiday_calendar: PROPRIO } });
+    expect(proprio.json().holiday_calendar).toBe(PROPRIO);
   });
 });
 

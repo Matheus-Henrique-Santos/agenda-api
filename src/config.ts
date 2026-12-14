@@ -22,6 +22,12 @@ const esquema = z.object({
   // Idempotency-Key vale por IDEMPOTENCY_TTL_HOURS; a varredura apaga as vencidas a cada IDEMPOTENCY_SWEEP_MS.
   IDEMPOTENCY_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(24),
   IDEMPOTENCY_SWEEP_MS: z.coerce.number().int().min(60_000).max(86_400_000).default(3_600_000),
+  // Feriados por recurso (holiday_calendar) vindos do calendario-api; none = só os feriados embutidos.
+  HOLIDAY_DRIVER: z.enum(['none', 'calendario-api']).default('none'),
+  CALENDARIO_API_URL: z.url({ protocol: /^https?$/ }).optional(),
+  CALENDARIO_API_KEY: z.string().min(1).optional(),
+  CALENDARIO_API_TIMEOUT_MS: z.coerce.number().int().min(100).max(30_000).default(2000),
+  CALENDARIO_API_CACHE_SECONDS: z.coerce.number().int().min(0).max(86_400).default(300),
 });
 
 export type Config = z.infer<typeof esquema>;
@@ -35,6 +41,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const config = resultado.data;
   if (config.DEV_SEED && config.APP_ENV === 'production') {
     throw new Error('DEV_SEED=true é recusado com APP_ENV=production (a chave dev é pública)');
+  }
+  if (config.HOLIDAY_DRIVER === 'calendario-api' && (!config.CALENDARIO_API_URL || !config.CALENDARIO_API_KEY)) {
+    throw new Error('HOLIDAY_DRIVER=calendario-api exige CALENDARIO_API_URL e CALENDARIO_API_KEY');
   }
   return config;
 }

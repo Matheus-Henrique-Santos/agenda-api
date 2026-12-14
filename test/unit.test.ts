@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config.js';
+import { CalendarioApiProvider, closedDatesFrom, HolidayProviderError } from '../src/holiday-provider.js';
 import { canonicalJson, fingerprint, readIdempotencyKey } from '../src/idempotency.js';
 import { DEV_KEY, generateKey, isKeyFormat, keyPrefix, parseScopes } from '../src/keys.js';
 import { problemBody, ProblemError } from '../src/problem.js';
@@ -108,5 +109,89 @@ describe('webhooks', () => {
     expect(isPrivateAddress('169.254.169.254')).toBe(true);
     expect(isPrivateAddress('::ffff:10.0.0.1')).toBe(true);
     expect(isPrivateAddress('8.8.8.8')).toBe(false);
+  });
+});
+
+describe('CalendarioApiProvider (contrato do GET /v1/holidays do calendario-api)', () => {
+  const corpo = {
+    calendar: 'banking',
+    year: 2027,
+    holidays: [
+      { date: '2027-02-08', weekday: 'segunda-feira', name: 'Carnaval (segunda-feira)', kind: 'banking', closed: true },
+      { date: '2027-12-24', weekday: 'sexta-feira', name: 'Véspera de Natal', kind: 'banking_no_business', closed: false },
+      { date: 'lixo', name: 1 },
+    ],
+  };
+  function servidorFalso(respostas: Array<() => Response>) {
+    const pedidos: Array<{ url: string; headers: Record<string, string> }> = [];
+    const fetchFalso = (async (url: string, init: RequestInit) => {
+      pedidos.push({ url, headers: init.headers as Record<string, string> });
+      const proxima = respostas.shift();
+      if (!proxima) throw new Error('sem resposta');
+      return proxima();
+    }) as unknown as typeof fetch;
+    return { pedidos, fetchFalso };
+  }
+  const json = (b: unknown, etag = '"v1"') => () => new Response(JSON.stringify(b), { status: 200, headers: { etag, 'content-type': 'application/json' } });
+
+  it('monta a consulta (uf só em national/banking), filtra itens inválidos e manda a chave', async () => {
+    const { pedidos, fetchFalso } = servidorFalso([json(corpo), json({ holidays: [] })]);
+    const p = new CalendarioApiProvider({ baseUrl: 'http://cal:8150/', apiKey: 'ca_x', fetch: fetchFalso });
+    const lista = await p.holidays('banking', 'SP', 2027);
+    expect(lista).toEqual([
+      { date: '2027-02-08', name: 'Carnaval (segunda-feira)', kind: 'banking', closed: true },
+      { date: '2027-12-24', name: 'Véspera de Natal', kind: 'banking_no_business', closed: false },
+    ]);
+    expect(pedidos[0]!.url).toBe('http://cal:8150/v1/holidays?year=2027&calendar=banking&uf=SP');
+    expect(pedidos[0]!.headers['authorization']).toBe('Bearer ca_x');
+    await p.holidays('ca:0b9c6a5e-3f1d-4c2a-9e8b-7a6d5c4b3a21', 'SP', 2027);
+    expect(pedidos[1]!.url).toBe('http://cal:8150/v1/holidays?year=2027&calendar=0b9c6a5e-3f1d-4c2a-9e8b-7a6d5c4b3a21');
+  });
+
+  it('cache: dentro do prazo não chama; depois revalida com If-None-Match e 304 reaproveita', async () => {
+    let agora = 0;
+    const { pedidos, fetchFalso } = servidorFalso([json(corpo, '"e1"'), () => new Response(null, { status: 304 })]);
+    const p = new CalendarioApiProvider({ baseUrl: 'http://cal', apiKey: 'k', cacheSeconds: 60, fetch: fetchFalso, now: () => agora });
+    const primeira = await p.holidays('banking', null, 2027);
+    agora = 59_000;
+    expect(await p.holidays('banking', null, 2027)).toBe(primeira);
+    expect(pedidos).toHaveLength(1);
+    agora = 61_000;
+    expect(await p.holidays('banking', null, 2027)).toEqual(primeira);
+    expect(pedidos).toHaveLength(2);
+    expect(pedidos[1]!.headers['if-none-match']).toBe('"e1"');
+  });
+
+  it('404 vira notFound; rede, 5xx e corpo inválido viram HolidayProviderError', async () => {
+    const { fetchFalso } = servidorFalso([
+      () => new Response('{}', { status: 404 }),
+      () => new Response('{}', { status: 503 }),
+      () => new Response('{"data":[]}', { status: 200 }),
+    ]);
+    const p = new CalendarioApiProvider({ baseUrl: 'http://cal', apiKey: 'k', fetch: fetchFalso });
+    await expect(p.holidays('ca:0b9c6a5e-3f1d-4c2a-9e8b-7a6d5c4b3a21', null, 2027)).rejects.toMatchObject({ notFound: true });
+    await expect(p.holidays('banking', null, 2027)).rejects.toMatchObject({ notFound: false, message: /503/ });
+    await expect(p.holidays('banking', null, 2028)).rejects.toThrow(/sem "holidays"/);
+    await expect(p.holidays('banking', null, 2029)).rejects.toBeInstanceOf(HolidayProviderError);
+    await expect(p.holidays('bancario', null, 2027)).rejects.toThrow(/inválido/);
+  });
+
+  it('dias fechados: closed sempre; facultativo só com closed_on_optional_holidays', () => {
+    const lista = [
+      { date: '2027-02-08', name: 'Carnaval', kind: 'optional', closed: false },
+      { date: '2027-04-21', name: 'Tiradentes', kind: 'national', closed: true },
+      { date: '2027-12-24', name: 'Véspera', kind: 'banking_no_business', closed: false },
+    ];
+    expect(closedDatesFrom(lista, false)).toEqual(['2027-04-21']);
+    expect(closedDatesFrom(lista, true)).toEqual(['2027-02-08', '2027-04-21']);
+  });
+
+  it('config: driver calendario-api exige URL e chave', () => {
+    const base = { DATABASE_URL: 'postgres://x', APP_ENV: 'test' };
+    expect(loadConfig(base).HOLIDAY_DRIVER).toBe('none');
+    expect(() => loadConfig({ ...base, HOLIDAY_DRIVER: 'calendario-api' })).toThrow(/CALENDARIO_API_URL/);
+    const ok = loadConfig({ ...base, HOLIDAY_DRIVER: 'calendario-api', CALENDARIO_API_URL: 'http://cal:8150', CALENDARIO_API_KEY: 'ca_x' });
+    expect(ok.CALENDARIO_API_TIMEOUT_MS).toBe(2000);
+    expect(() => loadConfig({ ...base, HOLIDAY_DRIVER: 'calendario-api', CALENDARIO_API_URL: 'ftp://cal', CALENDARIO_API_KEY: 'k' })).toThrow();
   });
 });

@@ -4,6 +4,7 @@ import Fastify, { type FastifyError, type FastifyInstance } from 'fastify';
 import { jsonSchemaTransform, serializerCompiler, validatorCompiler, type ZodTypeProvider } from 'fastify-type-provider-zod';
 import type { Config } from './config.js';
 import type { Db } from './db.js';
+import { createHolidayProvider, type HolidayProvider } from './holiday-provider.js';
 import { DEV_KEY } from './keys.js';
 import { RESPOSTAS, respostaOpenApi } from './openapi-responses.js';
 import { ProblemError, sendProblem } from './problem.js';
@@ -18,9 +19,12 @@ import { webhooksRoutes } from './routes/webhooks.js';
 export interface Deps {
   config: Config;
   db: Db;
+  /** Fonte de feriados por recurso; omitido = criada pela config (HOLIDAY_DRIVER), null = desligada. */
+  holidays?: HolidayProvider | null;
 }
 
-export async function buildApp(deps: Deps, opcoes: { logger?: boolean } = {}): Promise<FastifyInstance> {
+export async function buildApp(entrada: Deps, opcoes: { logger?: boolean } = {}): Promise<FastifyInstance> {
+  const deps: Deps = { ...entrada, holidays: entrada.holidays !== undefined ? entrada.holidays : createHolidayProvider(entrada.config) };
   const app = Fastify({
     logger: opcoes.logger ? { level: 'info', redact: ['req.headers.authorization'] } : false,
     bodyLimit: 64 * 1024,
