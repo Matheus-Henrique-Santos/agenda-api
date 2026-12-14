@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Matheus-Henrique-Santos/agenda-api/actions/workflows/ci.yml/badge.svg)](https://github.com/Matheus-Henrique-Santos/agenda-api/actions/workflows/ci.yml)
 
-API de agenda plugável: **recursos** (profissional, box de oficina, sala), **expediente semanal**, **exceções por data**, feriados brasileiros, disponibilidade e reservas sem sobreposição. Feita para vários sistemas usarem a mesma agenda — hoje o Torque (oficina, Laravel) e o ZenFisio (clínica, NestJS) já têm adaptador para ela.
+API de agenda plugável: **recursos** (profissional, box de oficina, sala), **expediente semanal**, **exceções por data**, feriados brasileiros, disponibilidade e reservas sem sobreposição. Feita para vários sistemas usarem a mesma agenda — hoje o Torque (oficina, Laravel) e o controlador_agendas (clínica, NestJS) já têm adaptador para ela.
 
 **Decisões em 5 linhas**
 
@@ -107,11 +107,11 @@ Autenticação: `Authorization: Bearer ag_…`. JSON em snake_case. Escopos: `re
 
 - A reserva ocupa `[starts_at, ends_at)`: terminar às 10:00 e outra começar às 10:00 não é conflito. Duração máxima de 24 horas; instantes ISO-8601 com fuso, devolvidos no fuso do recurso.
 - **Capacidade**: o recurso aceita até `capacity` reservas **simultâneas** (com `capacity: 1`, nenhuma sobreposição). Cada reserva/movimento trava a agenda do recurso no PostgreSQL (`pg_advisory_xact_lock`) antes de contar as ocupações, então 20 pedidos no mesmo horário dão exatamente `capacity` reservas e o resto recebe **409** `slot_unavailable`.
-- **Expediente**: com expediente cadastrado, a reserva precisa caber inteira num intervalo do dia (ou da exceção da data), fora de feriado → senão **422** `outside_hours`. **Recurso sem expediente** (como o Torque e o ZenFisio criam) aceita qualquer horário: o sistema de origem cuida do horário de funcionamento e a agenda garante a capacidade; exceções cadastradas na data continuam valendo.
+- **Expediente**: com expediente cadastrado, a reserva precisa caber inteira num intervalo do dia (ou da exceção da data), fora de feriado → senão **422** `outside_hours`. **Recurso sem expediente** (como o Torque e o controlador_agendas criam) aceita qualquer horário: o sistema de origem cuida do horário de funcionamento e a agenda garante a capacidade; exceções cadastradas na data continuam valendo.
 - **Passado**: criar ou mover para um horário que começou há mais de 5 minutos → **422** `booking_in_past`. A capacidade e o "ativo" do recurso são relidos depois da trava do recurso, então uma mudança feita enquanto a reserva esperava já vale.
 - **Chave dev** (`ag_dev_matheus_123`): em `APP_ENV=production` nunca autentica, mesmo que exista no banco.
 - **Mover** (`PATCH`) segue as mesmas regras, pode trocar de recurso e não conflita com o próprio horário; se o destino estiver ocupado, a reserva original fica como estava. Reserva cancelada não muda (**409** `booking_cancelled`).
-- `external_ref` é a referência no sistema de origem (`zenfisio:appointment:123`), usada para achar reservas pela listagem.
+- `external_ref` é a referência no sistema de origem (`controlador_agendas:appointment:123`), usada para achar reservas pela listagem.
 
 ### Webhooks
 

@@ -27,7 +27,7 @@ const TITULOS: Record<number, string> = {
 
 /**
  * Corpo problem+json com o campo de compatibilidade `error: {code, message}`, que os adaptadores
- * já integrados (Torque em PHP, ZenFisio em TypeScript) leem para registrar o motivo.
+ * já integrados (Torque em PHP, controlador_agendas em TypeScript) leem para registrar o motivo.
  */
 export function problemBody(erro: ProblemError): Record<string, unknown> {
   return {

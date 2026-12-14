@@ -40,7 +40,7 @@ beforeAll(async () => {
   await app.ready();
   contrato = await vigiarContrato(app);
   chaveA = (await createClient(db, 'Torque', ['resources:read', 'resources:write'])).key;
-  chaveB = (await createClient(db, 'ZenFisio', ['resources:read', 'resources:write'])).key;
+  chaveB = (await createClient(db, 'controlador_agendas', ['resources:read', 'resources:write'])).key;
   soLeitura = (await createClient(db, 'Painel', ['resources:read'])).key;
 });
 
@@ -84,18 +84,18 @@ describe('recursos', () => {
   });
 
   it('Idempotency-Key: mesmo pedido → mesmo recurso (200 + Idempotent-Replayed); outro corpo → 422', async () => {
-    const corpo = { name: 'Dra. Ana', external_ref: 'zenfisio:clinic:1:professional:7' };
-    const primeiro = await criarRecurso(chaveB, corpo, 'zenfisio:professional:7');
+    const corpo = { name: 'Dra. Ana', external_ref: 'controlador_agendas:clinic:1:professional:7' };
+    const primeiro = await criarRecurso(chaveB, corpo, 'controlador_agendas:professional:7');
     expect(primeiro.statusCode).toBe(201);
-    const repetido = await criarRecurso(chaveB, { external_ref: corpo.external_ref, name: corpo.name }, 'zenfisio:professional:7');
+    const repetido = await criarRecurso(chaveB, { external_ref: corpo.external_ref, name: corpo.name }, 'controlador_agendas:professional:7');
     expect(repetido.statusCode).toBe(200);
     expect(repetido.headers['idempotent-replayed']).toBe('true');
     expect(repetido.json().id).toBe(primeiro.json().id);
-    const outro = await criarRecurso(chaveB, { name: 'Dr. Beto' }, 'zenfisio:professional:7');
+    const outro = await criarRecurso(chaveB, { name: 'Dr. Beto' }, 'controlador_agendas:professional:7');
     expect(outro.statusCode).toBe(422);
     expect(outro.json().code).toBe('idempotency_key_reused');
     // A mesma chave em outro cliente é outra chave.
-    const outroCliente = await criarRecurso(chaveA, { name: 'Box 9' }, 'zenfisio:professional:7');
+    const outroCliente = await criarRecurso(chaveA, { name: 'Box 9' }, 'controlador_agendas:professional:7');
     expect(outroCliente.statusCode).toBe(201);
   });
 
@@ -565,7 +565,7 @@ describe('reservas', () => {
     const criadas = [];
     for (const [i, h] of horas.entries()) {
       const fim = `${String(Number(h.slice(0, 2)) + 1).padStart(2, '0')}:00`;
-      criadas.push((await reservar(chave, { resource_id: id, starts_at: em(h), ends_at: em(fim), external_ref: `zenfisio:appointment:${i}` })).json());
+      criadas.push((await reservar(chave, { resource_id: id, starts_at: em(h), ends_at: em(fim), external_ref: `controlador_agendas:appointment:${i}` })).json());
     }
     await app.inject({ method: 'POST', url: `/v1/bookings/${criadas[3].id}/cancel`, headers: auth(chave) });
     const listar = async (query: string) => (await app.inject({ method: 'GET', url: `/v1/bookings?resource=${id}&${query}`, headers: auth(chave) })).json();
@@ -580,7 +580,7 @@ describe('reservas', () => {
       criadas[1].id,
       criadas[2].id,
     ]);
-    expect((await listar('external_ref=zenfisio:appointment:2')).data.map((b: { id: string }) => b.id)).toEqual([criadas[2].id]);
+    expect((await listar('external_ref=controlador_agendas:appointment:2')).data.map((b: { id: string }) => b.id)).toEqual([criadas[2].id]);
     expect((await app.inject({ method: 'GET', url: '/v1/bookings?cursor=lixo', headers: auth(chave) })).json().code).toBe('invalid_cursor');
   });
 

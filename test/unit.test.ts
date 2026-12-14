@@ -66,7 +66,7 @@ describe('idempotência', () => {
 
   it('aceita as chaves usadas pelos adaptadores e recusa vazias, longas ou com espaço', () => {
     expect(readIdempotencyKey('torque-1-bay-2')).toBe('torque-1-bay-2');
-    expect(readIdempotencyKey('zenfisio:professional:9b2f6a1e')).toBe('zenfisio:professional:9b2f6a1e');
+    expect(readIdempotencyKey('controlador_agendas:professional:9b2f6a1e')).toBe('controlador_agendas:professional:9b2f6a1e');
     expect(readIdempotencyKey(undefined)).toBeUndefined();
     for (const ruim of ['', 'com espaço', 'x'.repeat(201), 'ação']) {
       expect(() => readIdempotencyKey(ruim)).toThrow(ProblemError);

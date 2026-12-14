@@ -105,7 +105,7 @@ const PROBLEMA = {
     detail: { type: 'string' },
     error: {
       type: 'object',
-      description: 'Compatibilidade com os adaptadores do Torque e da ZenFisio',
+      description: 'Compatibilidade com os adaptadores do Torque e da controlador_agendas',
       properties: { code: { type: 'string' }, message: { type: 'string' } },
     },
   },
