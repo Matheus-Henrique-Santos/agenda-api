@@ -189,6 +189,9 @@ describe('CalendarioApiProvider (contrato do GET /v1/holidays do calendario-api)
   it('config: driver calendario-api exige URL e chave', () => {
     const base = { DATABASE_URL: 'postgres://x', APP_ENV: 'test' };
     expect(loadConfig(base).HOLIDAY_DRIVER).toBe('none');
+    // O compose passa as variáveis vazias quando o .env não as define.
+    expect(loadConfig({ ...base, HOLIDAY_DRIVER: 'none', CALENDARIO_API_URL: '', CALENDARIO_API_KEY: '' }).CALENDARIO_API_URL).toBeUndefined();
+    expect(() => loadConfig({ ...base, HOLIDAY_DRIVER: 'calendario-api', CALENDARIO_API_URL: '', CALENDARIO_API_KEY: '' })).toThrow(/exige/);
     expect(() => loadConfig({ ...base, HOLIDAY_DRIVER: 'calendario-api' })).toThrow(/CALENDARIO_API_URL/);
     const ok = loadConfig({ ...base, HOLIDAY_DRIVER: 'calendario-api', CALENDARIO_API_URL: 'http://cal:8150', CALENDARIO_API_KEY: 'ca_x' });
     expect(ok.CALENDARIO_API_TIMEOUT_MS).toBe(2000);
