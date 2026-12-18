@@ -31,7 +31,7 @@ powershell -ExecutionPolicy Bypass -File .\dev.ps1 -Acao Reset -Sim   # apaga o 
 ```bash
 git clone https://github.com/Matheus-Henrique-Santos/agenda-api.git ~/agenda-api
 cd ~/agenda-api
-./dev.sh            # sobe   (também: down, reset, logs, status)
+./dev.sh            # sobe   (também: down, reset, logs, status, validate)
 ```
 
 O script confere o Docker e a porta, cria o `.env`, sobe API + PostgreSQL, aplica as migrations e espera o healthcheck. Ao final:
@@ -65,6 +65,27 @@ Chave para outro sistema (mostrada uma única vez):
 ```bash
 docker compose exec api node dist/cli.js create-client --name Torque --scopes resources:read,resources:write,bookings:read,bookings:write
 ```
+
+### Validar no seu PC
+
+Um comando sobe a stack (se ainda não estiver no ar) e percorre a API como um cliente faria: cadastra um recurso com expediente, consulta feriados e horários livres, reserva, tenta o horário ocupado (recusado), remarca, cancela e cadastra um webhook. Usa um recurso novo a cada execução e o desativa no fim.
+
+```bash
+./dev.sh validate          # WSL / Linux
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\dev.ps1 Validate         # Windows (PowerShell 5.1 ou 7)
+```
+
+Precisa do **Node.js 20+** (Windows: `winget install OpenJS.NodeJS.LTS`; WSL: `nvm install --lts`), sem instalar pacote nenhum. Cada fluxo sai com ✓ ou ✗ e o motivo, e no fim vem o resumo:
+
+```text
+Validação: 9/9 fluxos ok
+Relatório: validacao/2026-12-17_2105/relatorio.md
+```
+
+A pasta `validacao/<data>/` (fora do Git) guarda `relatorio.md`, `resultado.json` e `feriados-2027-sp.json`. O código de saída é diferente de 0 se algum fluxo falhar. O CI roda os dois scripts a cada mudança.
 
 ## API (v1)
 
