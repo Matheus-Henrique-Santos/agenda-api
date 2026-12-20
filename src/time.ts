@@ -30,6 +30,12 @@ export function isCalendarDate(texto: string): boolean {
   return d.getUTCFullYear() === ano && d.getUTCMonth() === mes - 1 && d.getUTCDate() === dia;
 }
 
+/** Instante (ano em UTC) que a agenda aceita: fora disso o PostgreSQL ou o cálculo de feriados recusaria com um 500. */
+export function isSupportedInstant(instante: Date): boolean {
+  const ano = instante.getUTCFullYear();
+  return ano >= 1900 && ano <= 2200;
+}
+
 /** Fuso IANA ("America/Sao_Paulo", "UTC"); deslocamentos soltos como "-03:00" não valem. */
 export function isIanaTimeZone(fuso: string): boolean {
   if (!/^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+)*$/.test(fuso) || fuso.length > 64) return false;

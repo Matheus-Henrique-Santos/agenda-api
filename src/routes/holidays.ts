@@ -3,6 +3,7 @@ import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import type { Deps } from '../app.js';
 import { authenticate, requireScope } from '../auth.js';
+import { inTransaction, lockHolidays } from '../db.js';
 import type pg from 'pg';
 import { isUf, nationalHolidays, stateHolidays, UFS, type Holiday, type Uf } from '../holidays.js';
 import { ProblemError } from '../problem.js';
@@ -82,11 +83,14 @@ export function holidaysRoutes({ db }: Deps): FastifyPluginAsync {
       async (request, reply) => {
         const { date, name, recurring } = request.body;
         try {
-          const { rows } = await db.query<ClientHolidayRow>(
-            `INSERT INTO client_holidays (client_id, date, name, recurring) VALUES ($1, $2, $3, $4)
-             RETURNING id, to_char(date, 'YYYY-MM-DD') AS date, name, recurring`,
-            [request.client.id, date, name, recurring],
-          );
+          const { rows } = await inTransaction(db, async (tx) => {
+            await lockHolidays(tx, request.client.id, 'mudar');
+            return tx.query<ClientHolidayRow>(
+              `INSERT INTO client_holidays (client_id, date, name, recurring) VALUES ($1, $2, $3, $4)
+               RETURNING id, to_char(date, 'YYYY-MM-DD') AS date, name, recurring`,
+              [request.client.id, date, name, recurring],
+            );
+          });
           const r = rows[0]!;
           return reply.code(201).send({ id: r.id, date: r.date, name: r.name, type: 'client', recurring: r.recurring });
         } catch (erro) {

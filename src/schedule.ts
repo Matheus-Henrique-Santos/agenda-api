@@ -88,6 +88,19 @@ export async function loadSchedule(
   };
 }
 
+/** Feriado que fecha o recurso nesta data local. Sem expediente cadastrado, feriado não fecha. */
+export async function closedByHoliday(
+  db: Executor,
+  clientId: string,
+  recurso: ScheduledResource,
+  data: string,
+  opcoes: ScheduleOptions = {},
+): Promise<boolean> {
+  const dia = DateTime.fromISO(data, { zone: recurso.timezone });
+  const agenda = await loadSchedule(db, clientId, recurso, dia, dia, opcoes);
+  return agenda.weekly.size > 0 && agenda.closedDates.has(data);
+}
+
 /**
  * Fotografia dos feriados do recurso no período, buscada fora da transação. A falha também fica guardada:
  * dentro da transação ela vira os feriados embutidos na hora, sem nova espera. Só volta ao serviço se o

@@ -103,7 +103,7 @@ Autenticação: `Authorization: Bearer ag_…`. JSON em snake_case. Escopos: `re
 | `DELETE` | `/v1/resources/{id}` | Desativa (não apaga) → 204 |
 | `GET` / `PUT` | `/v1/resources/{id}/hours` | Expediente semanal; `PUT` substitui tudo: `{hours: [{weekday 0–6 (0 = domingo), start "HH:MM", end "HH:MM"}]}` |
 | `GET` | `/v1/resources/{id}/exceptions` | Exceções por data (`?from=AAAA-MM-DD&to=…`) |
-| `POST` | `/v1/resources/{id}/exceptions` | `{date, closed: true}` (dia fechado) **ou** `{date, intervals: [{start, end}]}` (horário especial), `reason?` → 201 |
+| `POST` | `/v1/resources/{id}/exceptions` | `{date, closed: true}` (dia fechado) **ou** `{date, intervals: [{start, end}]}` (horário especial), `reason?` → 201. Horário especial em feriado não abre o dia: a resposta traz `warning` |
 | `DELETE` | `/v1/resources/{id}/exceptions/{exceptionId}` | Remove a exceção → 204 |
 | `GET` | `/v1/holidays?year=2027&uf=SP` | Feriados do ano: `{data: [{date, name, type: national\|optional\|state\|client}]}` |
 | `POST` / `DELETE` | `/v1/holidays`, `/v1/holidays/{id}` | Feriados do cliente (municipais, recesso): `{date, name, recurring?}` — `recurring` repete todo ano |
@@ -143,7 +143,7 @@ Autenticação: `Authorization: Bearer ag_…`. JSON em snake_case. Escopos: `re
 - A reserva ocupa `[starts_at, ends_at)`: terminar às 10:00 e outra começar às 10:00 não é conflito. Duração máxima de 24 horas; instantes ISO-8601 com fuso, devolvidos no fuso do recurso.
 - **Capacidade**: o recurso aceita até `capacity` reservas **simultâneas** (com `capacity: 1`, nenhuma sobreposição). Cada reserva/movimento trava a agenda do recurso no PostgreSQL (`pg_advisory_xact_lock`) antes de contar as ocupações (e a busca no calendario-api acontece antes da trava), então 20 pedidos no mesmo horário dão exatamente `capacity` reservas e o resto recebe **409** `slot_unavailable`.
 - **Expediente**: com expediente cadastrado, a reserva precisa caber inteira num intervalo do dia (ou da exceção da data), fora de feriado → senão **422** `outside_hours`. **Recurso sem expediente** (como o Torque e o controlador_agendas criam) aceita qualquer horário: o sistema de origem cuida do horário de funcionamento e a agenda garante a capacidade; exceções cadastradas na data continuam valendo.
-- **Bloquear**: criar ou apagar exceção, trocar o expediente e desativar usam a mesma trava: esperam a reserva em andamento, então depois da resposta `GET /v1/bookings` já mostra tudo o que entrou antes do bloqueio e nada novo entra.
+- **Bloquear**: criar ou apagar exceção, trocar o expediente, desativar e cadastrar feriado seu esperam a reserva em andamento, então depois da resposta `GET /v1/bookings` já mostra tudo o que entrou antes do bloqueio e nada novo entra.
 - **Passado**: criar ou mover para um horário que começou há mais de 5 minutos → **422** `booking_in_past`. A capacidade e o "ativo" do recurso são relidos depois da trava do recurso, então uma mudança feita enquanto a reserva esperava já vale.
 - **Chave dev** (`ag_dev_matheus_123`): em `APP_ENV=production` nunca autentica, mesmo que exista no banco.
 - **Mover** (`PATCH`) segue as mesmas regras, pode trocar de recurso e não conflita com o próprio horário; se o destino estiver ocupado, a reserva original fica como estava. Reserva cancelada não muda (**409** `booking_cancelled`).

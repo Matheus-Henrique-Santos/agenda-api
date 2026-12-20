@@ -25,6 +25,27 @@ export interface Deps {
   now?: () => Date;
 }
 
+const MAX_PROFUNDIDADE = 100;
+
+/** Confere chaves e valores recebidos, sem recursão: o JSON pode vir com milhares de níveis. */
+function problemaNoTexto(raiz: unknown): string | null {
+  const pendentes: Array<[valor: unknown, nivel: number]> = [[raiz, 0]];
+  for (let atual = pendentes.pop(); atual; atual = pendentes.pop()) {
+    const [valor, nivel] = atual;
+    if (typeof valor === 'string') {
+      if (valor.includes('\0') || !valor.isWellFormed()) return 'A requisição tem um texto com caractere nulo (\\u0000) ou Unicode incompleto.';
+    } else if (valor !== null && typeof valor === 'object') {
+      if (nivel >= MAX_PROFUNDIDADE) return `O corpo tem mais de ${MAX_PROFUNDIDADE} níveis de aninhamento.`;
+      const lista = Array.isArray(valor);
+      for (const [chave, item] of Object.entries(valor)) {
+        if (!lista) pendentes.push([chave, nivel]);
+        pendentes.push([item, nivel + 1]);
+      }
+    }
+  }
+  return null;
+}
+
 export async function buildApp(entrada: Deps, opcoes: { logger?: boolean } = {}): Promise<FastifyInstance> {
   const deps: Deps = { ...entrada, holidays: entrada.holidays !== undefined ? entrada.holidays : createHolidayProvider(entrada.config) };
   const app = Fastify({
@@ -32,8 +53,18 @@ export async function buildApp(entrada: Deps, opcoes: { logger?: boolean } = {})
     bodyLimit: 64 * 1024,
   }).withTypeProvider<ZodTypeProvider>();
 
+  // O Fastify aceita text/plain por padrão; aqui só JSON, como o 415 documentado diz.
+  app.removeContentTypeParser('text/plain');
   app.setValidatorCompiler(validatorCompiler);
   app.setSerializerCompiler(serializerCompiler);
+
+  // O PostgreSQL recusa U+0000 e, em jsonb, surrogate solto: sem isto o pedido viraria um 500.
+  app.addHook('preValidation', async (request) => {
+    for (const parte of [request.body, request.query, request.params]) {
+      const problema = problemaNoTexto(parte);
+      if (problema) throw new ProblemError(400, 'invalid_request', problema);
+    }
+  });
 
   app.setNotFoundHandler((request, reply) =>
     sendProblem(reply, new ProblemError(404, 'not_found', `Rota ${request.method} ${request.url} não existe.`)),
@@ -98,8 +129,15 @@ const ERROS: Record<string, string> = {
   403: 'A chave não tem o escopo exigido (`forbidden`, com `requiredScope`)',
   404: 'Não existe ou é de outro cliente',
   409: 'Conflito: horário ocupado (`slot_unavailable`) ou `external_ref` repetido',
+  413: 'Corpo acima de 64 KB (`payload_too_large`)',
+  415: 'O corpo não é `application/json` (`unsupported_media_type`)',
   422: 'Regra violada (ver `code`: `outside_hours`, `overlapping_intervals`, `idempotency_key_reused`…)',
+  500: 'Falha inesperada (`internal_error`); tente de novo mais tarde',
 };
+
+/** Só onde o calendário do recurso é conferido no calendario-api. */
+const ROTAS_COM_503 = ['POST /v1/resources', 'PATCH /v1/resources/:id'];
+const COM_CORPO = ['POST', 'PUT', 'PATCH', 'DELETE'];
 
 const PROBLEMA = {
   type: 'object',
@@ -152,7 +190,12 @@ async function registerOpenApi(app: FastifyInstance): Promise<void> {
         const sucesso = RESPOSTAS[`${metodo} ${url}`] ?? { 200: { description: 'OK' } };
         const respostas: Record<string, unknown> = {};
         for (const [status, resposta] of Object.entries(sucesso)) respostas[status] = respostaOpenApi(resposta);
-        for (const [status, descricao] of Object.entries(ERROS)) {
+        const erros = { ...ERROS };
+        if (!COM_CORPO.includes(metodo)) for (const status of ['413', '415']) delete erros[status];
+        if (ROTAS_COM_503.includes(`${metodo} ${url}`)) {
+          erros['503'] = 'Não deu para conferir o `holiday_calendar` no calendario-api (`holiday_provider_unavailable`)';
+        }
+        for (const [status, descricao] of Object.entries(erros)) {
           respostas[status] = { description: descricao, content: { 'application/problem+json': { schema: PROBLEMA } } };
         }
         schema['response'] = respostas;
