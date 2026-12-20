@@ -6,9 +6,11 @@ import { z } from 'zod';
 import type { Deps } from '../app.js';
 import { authenticate, requireScope } from '../auth.js';
 import { fitsSchedule, maxConcurrent } from '../availability.js';
+import { inTransaction, lockResource } from '../db.js';
+import type { HolidayProvider } from '../holiday-provider.js';
 import { readIdempotencyKey, runIdempotent } from '../idempotency.js';
 import { ProblemError } from '../problem.js';
-import { avisoDeFeriados, loadSchedule, type ScheduledResource, type ScheduleOptions } from '../schedule.js';
+import { avisoDeFeriados, holidaySnapshot, loadSchedule, type ScheduledResource, type ScheduleOptions } from '../schedule.js';
 import { enqueueEvent } from '../webhooks.js';
 
 type Executor = Pick<pg.PoolClient, 'query'>;
@@ -110,14 +112,6 @@ async function bookingOf(tx: Executor, clientId: string, id: string, lock = fals
 }
 
 /**
- * Trava a agenda do recurso até o fim da transação: quem reserva ou move para o mesmo recurso espera,
- * então a contagem de ocupações que vem depois é a definitiva (sem duas reservas na última vaga).
- */
-async function lockResource(tx: Executor, resourceId: string): Promise<void> {
-  await tx.query("SELECT pg_advisory_xact_lock(hashtextextended('agenda:resource:' || $1, 0))", [resourceId]);
-}
-
-/**
  * Pega o recurso já com a trava: lê uma vez para conferir o dono (404 sem travar recurso alheio),
  * trava e relê — capacidade e "active" podem ter mudado enquanto a requisição esperava a trava.
  */
@@ -162,20 +156,32 @@ export function bookingsRoutes({ db, holidays }: Deps): FastifyPluginAsync {
     return reply.code(resultado.status).send(resultado.body);
   };
 
-  /** Executa numa transação curta (sem Idempotency-Key). */
-  async function emTransacao<T>(operacao: (tx: pg.PoolClient) => Promise<T>): Promise<T> {
-    const tx = await db.connect();
-    try {
-      await tx.query('BEGIN');
-      const resultado = await operacao(tx);
-      await tx.query('COMMIT');
-      return resultado;
-    } catch (erro) {
-      await tx.query('ROLLBACK').catch(() => undefined);
+  /**
+   * Busca no calendario-api os feriados do período ANTES de abrir a transação: com o serviço lento, a espera não
+   * segura a trava do recurso nem uma conexão do pool. Sem driver, sem calendário ou sem recurso, nada a buscar.
+   */
+  async function feriadosAntes(clientId: string, resourceId: string, inicio: DateTime, fim: DateTime): Promise<HolidayProvider | null> {
+    if (!holidays) return null;
+    const recurso = await resourceOf(db, clientId, resourceId).catch((erro: unknown) => {
+      if (erro instanceof ProblemError) return null; // o 404 sai de dentro da transação, na ordem de sempre
       throw erro;
-    } finally {
-      tx.release();
-    }
+    });
+    return recurso ? holidaySnapshot(holidays, recurso, inicio, fim) : holidays;
+  }
+
+  /** O mesmo para mover: destino e período são os do pedido, completados com os da reserva atual. */
+  async function feriadosParaMover(
+    clientId: string,
+    id: string,
+    corpo: { resource_id?: string | undefined; starts_at?: string | undefined; ends_at?: string | undefined },
+  ): Promise<HolidayProvider | null> {
+    if (!holidays || !(corpo.resource_id ?? corpo.starts_at ?? corpo.ends_at)) return holidays ?? null;
+    const atual = await bookingOf(db, clientId, id);
+    const inicio = DateTime.fromISO(corpo.starts_at ?? atual.starts_at.toISOString());
+    const fim = DateTime.fromISO(corpo.ends_at ?? atual.ends_at.toISOString());
+    // Período inválido: a transação responde o 422, sem buscar nada.
+    if (fim <= inicio || fim.diff(inicio, 'hours').hours > MAX_BOOKING_HOURS) return holidays;
+    return feriadosAntes(clientId, corpo.resource_id ?? atual.resource_id, inicio, fim);
   }
 
   return async (instancia) => {
@@ -213,10 +219,11 @@ export function bookingsRoutes({ db, holidays }: Deps): FastifyPluginAsync {
         const { resource_id, external_ref, metadata } = request.body;
         const { inicio, fim } = parsePeriod(request.body.starts_at, request.body.ends_at);
         const clientId = request.client.id;
+        const feriados = await feriadosAntes(clientId, resource_id, inicio, fim);
         const resultado = await runIdempotent(db, clientId, chave, 'POST /v1/bookings', request.body, async (tx) => {
           assertNotPast(inicio);
           const recurso = await lockedResourceOf(tx, clientId, resource_id);
-          await assertBookable(tx, clientId, recurso, inicio, fim, { holidays, onHolidayFallback: avisoDeFeriados(request) });
+          await assertBookable(tx, clientId, recurso, inicio, fim, { holidays: feriados, onHolidayFallback: avisoDeFeriados(request) });
           const { rows } = await tx.query<{ id: string }>(
             `INSERT INTO bookings (client_id, resource_id, starts_at, ends_at, external_ref, metadata)
              VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
@@ -303,7 +310,8 @@ export function bookingsRoutes({ db, holidays }: Deps): FastifyPluginAsync {
       async (request) => {
         const clientId = request.client.id;
         const corpo = request.body;
-        return emTransacao(async (tx) => {
+        const feriados = await feriadosParaMover(clientId, request.params.id, corpo);
+        return inTransaction(db, async (tx) => {
           const atual = await bookingOf(tx, clientId, request.params.id, true);
           if (atual.status === 'cancelled') {
             throw new ProblemError(409, 'booking_cancelled', 'A reserva foi cancelada e não pode ser alterada.');
@@ -319,7 +327,7 @@ export function bookingsRoutes({ db, holidays }: Deps): FastifyPluginAsync {
             // Mover segue as regras de uma reserva nova; ela mesma não conta como ocupação.
             assertNotPast(inicio);
             const recurso = await lockedResourceOf(tx, clientId, destino);
-            await assertBookable(tx, clientId, recurso, inicio, fim, { excludeBooking: atual.id, holidays, onHolidayFallback: avisoDeFeriados(request) });
+            await assertBookable(tx, clientId, recurso, inicio, fim, { excludeBooking: atual.id, holidays: feriados, onHolidayFallback: avisoDeFeriados(request) });
           }
           await tx.query(
             `UPDATE bookings SET resource_id = $2, starts_at = $3, ends_at = $4,
@@ -346,7 +354,7 @@ export function bookingsRoutes({ db, holidays }: Deps): FastifyPluginAsync {
     app.post('/v1/bookings/:id/cancel', { ...escrita, schema: { params: z.object({ id: z.string() }) } }, async (request) => {
       const clientId = request.client.id;
       // Idempotente: cancelar de novo devolve a mesma reserva cancelada (200).
-      return emTransacao(async (tx) => {
+      return inTransaction(db, async (tx) => {
         const atual = await bookingOf(tx, clientId, request.params.id, true);
         if (atual.status === 'cancelled') return presentBooking(atual);
         await tx.query("UPDATE bookings SET status = 'cancelled', cancelled_at = now(), updated_at = now() WHERE id = $1", [atual.id]);

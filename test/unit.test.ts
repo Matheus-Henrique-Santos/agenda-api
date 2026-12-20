@@ -176,6 +176,46 @@ describe('CalendarioApiProvider (contrato do GET /v1/holidays do calendario-api)
     await expect(p.holidays('bancario', null, 2027)).rejects.toThrow(/inválido/);
   });
 
+  it('falha fica guardada por alguns segundos: serviço fora não custa o timeout a cada pedido; 404 não fica', async () => {
+    let agora = 0;
+    const { pedidos, fetchFalso } = servidorFalso([
+      () => new Response('{}', { status: 503 }),
+      json(corpo),
+      () => new Response('{}', { status: 404 }),
+      json(corpo),
+    ]);
+    const p = new CalendarioApiProvider({ baseUrl: 'http://cal', apiKey: 'k', failureSeconds: 15, fetch: fetchFalso, now: () => agora });
+    await expect(p.holidays('banking', null, 2027)).rejects.toThrow(/503/);
+    agora = 14_000;
+    await expect(p.holidays('banking', null, 2027)).rejects.toThrow(/503/);
+    expect(pedidos).toHaveLength(1);
+    agora = 16_000;
+    expect(await p.holidays('banking', null, 2027)).toHaveLength(2);
+    const proprio = 'ca:0b9c6a5e-3f1d-4c2a-9e8b-7a6d5c4b3a21';
+    await expect(p.holidays(proprio, null, 2027)).rejects.toMatchObject({ notFound: true });
+    expect(await p.holidays(proprio, null, 2027)).toHaveLength(2);
+  });
+
+  it('serviço fora com calendário já lido: segue valendo o último, e volta a conferir depois da espera', async () => {
+    let agora = 0;
+    const { pedidos, fetchFalso } = servidorFalso([json(corpo), () => new Response('{}', { status: 503 }), json({ holidays: [] })]);
+    const p = new CalendarioApiProvider({ baseUrl: 'http://cal', apiKey: 'k', cacheSeconds: 60, failureSeconds: 15, fetch: fetchFalso, now: () => agora });
+    const lida = await p.holidays('banking', null, 2027);
+    agora = 61_000;
+    expect(await p.holidays('banking', null, 2027)).toEqual(lida);
+    agora = 70_000;
+    expect(await p.holidays('banking', null, 2027)).toEqual(lida);
+    expect(pedidos).toHaveLength(2);
+    agora = 77_000;
+    expect(await p.holidays('banking', null, 2027)).toEqual([]);
+
+    // Cache desligado: resposta antiga não vale, a falha aparece e a agenda usa os feriados embutidos.
+    const semCache = servidorFalso([json(corpo), () => new Response('{}', { status: 503 })]);
+    const q = new CalendarioApiProvider({ baseUrl: 'http://cal', apiKey: 'k', cacheSeconds: 0, fetch: semCache.fetchFalso, now: () => agora });
+    await q.holidays('banking', null, 2027);
+    await expect(q.holidays('banking', null, 2027)).rejects.toThrow(/503/);
+  });
+
   it('dias fechados: closed sempre; facultativo só com closed_on_optional_holidays', () => {
     const lista = [
       { date: '2027-02-08', name: 'Carnaval', kind: 'optional', closed: false },
