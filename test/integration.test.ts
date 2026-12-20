@@ -339,6 +339,8 @@ describe('feriados e disponibilidade', () => {
     const id = await recursoComExpediente(chaveA, { name: 'Sala Nova York', timezone: 'America/New_York' });
     expect((await disponivel(chaveA, id, '2026-10-01T00:00:00-04:00', '2026-12-02T00:00:00-05:00')).statusCode).toBe(200);
     expect((await disponivel(chaveA, id, '2026-10-01T00:00:00-04:00', '2026-12-02T00:30:00-05:00')).json().code).toBe('invalid_range');
+    // No começo do horário de verão, 62 × 24 h (conta em milissegundos) também passam.
+    expect((await disponivel(chaveA, id, '2027-02-01T17:00:00Z', '2027-04-04T17:00:00Z')).statusCode).toBe(200);
   });
 
   it('UF do recurso fecha o feriado estadual; facultativo só fecha se o recurso pedir', async () => {

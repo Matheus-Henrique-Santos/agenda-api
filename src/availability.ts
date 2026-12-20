@@ -115,7 +115,8 @@ export function availableSlots(agenda: Schedule, from: DateTime, to: DateTime, d
   let dia = from.setZone(zona).startOf('day');
   const ultimo = to.setZone(zona).startOf('day');
   while (dia <= ultimo) {
-    const mudaFuso = +dia.plus({ days: 1 }).startOf('day') - +dia !== 24 * 3_600_000;
+    // Com folga de 12 h para os dois lados: a consulta pode começar na segunda meia-noite de um dia repetido.
+    const mudaFuso = dia.minus({ hours: 12 }).offset !== dia.plus({ hours: 36 }).offset;
     const doDia: Array<{ inicio: DateTime; fim: DateTime }> = [];
     for (const intervalo of intervalsOn(agenda, dia)) {
       const primeiro = Math.ceil(intervalo.start / agenda.slotMinutes) * agenda.slotMinutes;

@@ -122,6 +122,10 @@ describe('disponibilidade', () => {
 
   it('meia-noite repetida (Havana) ou inexistente (Santiago): cada horário do dia é oferecido uma vez por passagem', () => {
     expect(livresEm('America/Havana', '2027-11-07', 60).slice(0, 4)).toEqual(['00:00-04:00', '00:30-04:00', '00:00-05:00', '00:30-05:00']);
+    // A consulta que começa na segunda meia-noite ainda traz os horários dela.
+    const segunda = DateTime.fromISO('2027-11-07T05:00:00Z', { zone: 'America/Havana' });
+    const daSegunda = availableSlots(madrugada('America/Havana'), segunda, segunda.plus({ hours: 3 }), 30);
+    expect(daSegunda.slice(0, 2).map((s) => s.starts_at.slice(11))).toEqual(['00:00:00-05:00', '00:30:00-05:00']);
     expect(livresEm('America/Santiago', '2027-09-05', 60)[0]).toBe('01:00-03:00');
   });
 

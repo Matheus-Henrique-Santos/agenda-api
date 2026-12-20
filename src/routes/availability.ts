@@ -56,8 +56,9 @@ export function availabilityRoutes({ db, holidays, now = () => new Date() }: Dep
           : { rows: [] as ResourceRow[] };
         const recurso = rows[0];
         if (!recurso) throw new ProblemError(404, 'resource_not_found', 'Recurso não encontrado.');
-        // Contado em dias do fuso do recurso: 62 dias que passam pelo fim do horário de verão têm uma hora a mais.
-        if (to > from.setZone(recurso.timezone).plus({ days: MAX_RANGE_DAYS })) {
+        // Vale o maior entre 62 dias do fuso do recurso e 62 × 24 h: a virada do horário de verão tira ou põe uma hora.
+        const teto = DateTime.max(from.setZone(recurso.timezone).plus({ days: MAX_RANGE_DAYS }), from.plus({ hours: 24 * MAX_RANGE_DAYS }));
+        if (to > teto) {
           throw new ProblemError(422, 'invalid_range', `Consulte no máximo ${MAX_RANGE_DAYS} dias por vez.`);
         }
         if (!recurso.active) return { data: [] };
