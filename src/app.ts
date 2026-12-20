@@ -21,6 +21,8 @@ export interface Deps {
   db: Db;
   /** Fonte de feriados por recurso; omitido = criada pela config (HOLIDAY_DRIVER), null = desligada. */
   holidays?: HolidayProvider | null;
+  /** Relógio da disponibilidade (os testes fixam uma data); padrão: o do sistema. */
+  now?: () => Date;
 }
 
 export async function buildApp(entrada: Deps, opcoes: { logger?: boolean } = {}): Promise<FastifyInstance> {

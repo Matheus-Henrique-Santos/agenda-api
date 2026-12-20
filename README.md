@@ -136,7 +136,7 @@ Autenticação: `Authorization: Bearer ag_…`. JSON em snake_case. Escopos: `re
   CALENDARIO_API_URL=http://host.docker.internal:8150
   CALENDARIO_API_KEY=ca_dev_matheus_123
   ```
-- `availability`: `from` e `to` são instantes ISO-8601 com fuso (ex.: `2027-05-24T00:00:00-03:00`), no máximo 62 dias; `duration` em minutos (5–1440). Os inícios seguem a grade do recurso (`slot_minutes`, contada da meia-noite local), cabem inteiros num intervalo do expediente do dia (ou da exceção da data) e respeitam a capacidade.
+- `availability`: `from` e `to` são instantes ISO-8601 com fuso (ex.: `2027-05-24T00:00:00-03:00`), no máximo 62 dias (contados no fuso do recurso); `duration` em minutos (5–1440). Os inícios seguem a grade do recurso (`slot_minutes`, contada da meia-noite local), cabem inteiros num intervalo do expediente do dia (ou da exceção da data) e respeitam a capacidade. Horário que já começou não aparece, mesmo com `from` no passado: dá para pedir "hoje desde 00:00". Em fusos com horário de verão, a hora pulada não é oferecida e a repetida aparece duas vezes, cada uma com o seu deslocamento.
 
 ### Reservas
 

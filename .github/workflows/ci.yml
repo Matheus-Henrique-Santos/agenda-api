@@ -156,9 +156,9 @@ jobs:
           jq -e '[.data[] | select(.date == "2027-07-09")][0].type == "state"' f.json
           id=$(curl -fsS localhost:8110/v1/resources -H "$H" -H "$J" -d '{"name":"Sala","uf":"SP"}' | jq -r .id)
           curl -fsS -X PUT "localhost:8110/v1/resources/$id/hours" -H "$H" -H "$J" \
-            -d '{"hours":[{"weekday":4,"start":"09:00","end":"11:00"},{"weekday":5,"start":"09:00","end":"11:00"}]}' > /dev/null
-          curl -fsS "localhost:8110/v1/availability?resource=$id&duration=60&from=2026-11-19T00:00:00-03:00&to=2026-11-21T00:00:00-03:00" -H "$H" | tee a.json
-          jq -e '[.data[].starts_at] == ["2026-11-19T09:00:00-03:00","2026-11-19T09:15:00-03:00","2026-11-19T09:30:00-03:00","2026-11-19T09:45:00-03:00","2026-11-19T10:00:00-03:00"]' a.json
+            -d '{"hours":[{"weekday":1,"start":"09:00","end":"11:00"},{"weekday":2,"start":"09:00","end":"11:00"}]}' > /dev/null
+          curl -fsS "localhost:8110/v1/availability?resource=$id&duration=60&from=2028-11-20T00:00:00-03:00&to=2028-11-22T00:00:00-03:00" -H "$H" | tee a.json
+          jq -e '[.data[].starts_at] == ["2028-11-21T09:00:00-03:00","2028-11-21T09:15:00-03:00","2028-11-21T09:30:00-03:00","2028-11-21T09:45:00-03:00","2028-11-21T10:00:00-03:00"]' a.json
       - name: Reservas (contrato do Torque e do controlador_agendas) — conflito, mover e cancelar
         run: |
           set -euo pipefail

@@ -22,7 +22,7 @@ interface ResourceRow {
   active: boolean;
 }
 
-export function availabilityRoutes({ db, holidays }: Deps): FastifyPluginAsync {
+export function availabilityRoutes({ db, holidays, now = () => new Date() }: Deps): FastifyPluginAsync {
   return async (instancia) => {
     const app = instancia.withTypeProvider<ZodTypeProvider>();
     app.addHook('onRequest', authenticate(db));
@@ -47,9 +47,6 @@ export function availabilityRoutes({ db, holidays }: Deps): FastifyPluginAsync {
         const from = DateTime.fromISO(request.query.from, { setZone: true });
         const to = DateTime.fromISO(request.query.to, { setZone: true });
         if (to <= from) throw new ProblemError(422, 'invalid_range', '"to" precisa ser depois de "from".');
-        if (to.diff(from, 'days').days > MAX_RANGE_DAYS) {
-          throw new ProblemError(422, 'invalid_range', `Consulte no máximo ${MAX_RANGE_DAYS} dias por vez.`);
-        }
         const { rows } = UUID.test(resource)
           ? await db.query<ResourceRow>(
               `SELECT id, capacity, timezone, uf, slot_minutes, closed_on_optional_holidays, holiday_calendar, active
@@ -59,11 +56,19 @@ export function availabilityRoutes({ db, holidays }: Deps): FastifyPluginAsync {
           : { rows: [] as ResourceRow[] };
         const recurso = rows[0];
         if (!recurso) throw new ProblemError(404, 'resource_not_found', 'Recurso não encontrado.');
+        // Vale o maior entre 62 dias do fuso do recurso e 62 × 24 h: a virada do horário de verão tira ou põe uma hora.
+        const teto = DateTime.max(from.setZone(recurso.timezone).plus({ days: MAX_RANGE_DAYS }), from.plus({ hours: 24 * MAX_RANGE_DAYS }));
+        if (to > teto) {
+          throw new ProblemError(422, 'invalid_range', `Consulte no máximo ${MAX_RANGE_DAYS} dias por vez.`);
+        }
         if (!recurso.active) return { data: [] };
 
-        const agenda = await loadSchedule(db, request.client.id, recurso, from, to, { holidays, onHolidayFallback: avisoDeFeriados(request) });
+        // Horário que já passou não é oferecido: POST /v1/bookings o recusaria com booking_in_past.
+        const desde = DateTime.max(from, DateTime.fromJSDate(now()));
+        if (desde >= to) return { data: [] };
+        const agenda = await loadSchedule(db, request.client.id, recurso, desde, to, { holidays, onHolidayFallback: avisoDeFeriados(request) });
         try {
-          return { data: availableSlots(agenda, from, to, duration) };
+          return { data: availableSlots(agenda, desde, to, duration) };
         } catch (erro) {
           if (erro instanceof TooManySlotsError) {
             throw new ProblemError(
