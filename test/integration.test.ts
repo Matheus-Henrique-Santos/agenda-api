@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app.js';
 import { createClient, seedDevClient } from '../src/clients.js';
 import { loadConfig } from '../src/config.js';
-import { createPool, migrate, type Db } from '../src/db.js';
+import { createPool, lockHolidays, migrate, type Db } from '../src/db.js';
 import { DEV_KEY } from '../src/keys.js';
 import { deliverDue, MAX_IN_FLIGHT_PER_WEBHOOK, sign, startDeliveryLoop } from '../src/webhooks.js';
 import { emitDueReminders } from '../src/reminders.js';
@@ -253,14 +253,14 @@ describe('expediente e exceções', () => {
     expect(especial.json().intervals).toEqual([{ start: '08:00', end: '12:00' }, { start: '13:00', end: '15:00' }]);
 
     expect((await app.inject({ method: 'POST', url, headers: auth(chaveA), payload: { date: '2026-12-24', closed: true } })).json().code).toBe('exception_exists');
-    for (const payload of [{ date: '2027-01-02' }, { date: '2027-01-02', closed: true, intervals: [{ start: '08:00', end: '09:00' }] }]) {
+    for (const payload of [{ date: '2038-01-02' }, { date: '2038-01-02', closed: true, intervals: [{ start: '08:00', end: '09:00' }] }]) {
       const r = await app.inject({ method: 'POST', url, headers: auth(chaveA), payload });
       expect(r.statusCode).toBe(422);
       expect(r.json().code).toBe('invalid_exception');
     }
-    const sobreposta = await app.inject({ method: 'POST', url, headers: auth(chaveA), payload: { date: '2027-01-03', intervals: [{ start: '08:00', end: '10:00' }, { start: '09:00', end: '11:00' }] } });
+    const sobreposta = await app.inject({ method: 'POST', url, headers: auth(chaveA), payload: { date: '2038-01-03', intervals: [{ start: '08:00', end: '10:00' }, { start: '09:00', end: '11:00' }] } });
     expect(sobreposta.json().code).toBe('overlapping_intervals');
-    expect((await app.inject({ method: 'POST', url, headers: auth(chaveA), payload: { date: '2027-02-30', closed: true } })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'POST', url, headers: auth(chaveA), payload: { date: '2038-02-30', closed: true } })).statusCode).toBe(400);
 
     const dezembro = await app.inject({ method: 'GET', url: `${url}?from=2026-12-01&to=2026-12-30`, headers: auth(chaveA) });
     expect(dezembro.json().data.map((e: { date: string }) => e.date)).toEqual(['2026-12-24']);
@@ -356,7 +356,7 @@ describe('feriados e disponibilidade', () => {
     expect((await disponivel(chaveA, id, '2026-10-01T00:00:00-04:00', '2026-12-02T00:00:00-05:00')).statusCode).toBe(200);
     expect((await disponivel(chaveA, id, '2026-10-01T00:00:00-04:00', '2026-12-02T00:30:00-05:00')).json().code).toBe('invalid_range');
     // No começo do horário de verão, 62 × 24 h (conta em milissegundos) também passam.
-    expect((await disponivel(chaveA, id, '2027-02-01T17:00:00Z', '2027-04-04T17:00:00Z')).statusCode).toBe(200);
+    expect((await disponivel(chaveA, id, '2038-02-01T17:00:00Z', '2038-04-04T17:00:00Z')).statusCode).toBe(200);
   });
 
   it('UF do recurso fecha o feriado estadual; facultativo só fecha se o recurso pedir', async () => {
@@ -400,7 +400,7 @@ describe('reservas', () => {
       headers: auth(k, idempotencyKey ? { 'idempotency-key': idempotencyKey } : {}),
       payload: corpo,
     });
-  const em = (hora: string, dia = '2027-05-24') => `${dia}T${hora}:00-03:00`; // seg 24/05/2027
+  const em = (hora: string, dia = '2038-05-24') => `${dia}T${hora}:00-03:00`; // seg 24/05/2038
 
   async function recurso(k: string, corpo: Record<string, unknown> = {}, expediente = true) {
     const { id } = (await criarRecurso(k, { name: 'Box', ...corpo })).json();
@@ -421,7 +421,7 @@ describe('reservas', () => {
     const id = await recurso(chave);
     const corpo = {
       resource_id: id,
-      starts_at: '2027-05-24T12:00:00Z', // 09:00 em SP
+      starts_at: '2038-05-24T12:00:00Z', // 09:00 em SP
       ends_at: em('10:00'),
       external_ref: 'torque:workshop:1:bay:1',
       metadata: { service_order_id: 42 },
@@ -431,8 +431,8 @@ describe('reservas', () => {
     const reserva = r.json();
     expect(reserva).toMatchObject({
       resource_id: id,
-      starts_at: '2027-05-24T09:00:00-03:00',
-      ends_at: '2027-05-24T10:00:00-03:00',
+      starts_at: '2038-05-24T09:00:00-03:00',
+      ends_at: '2038-05-24T10:00:00-03:00',
       status: 'confirmed',
       external_ref: 'torque:workshop:1:bay:1',
       metadata: { service_order_id: 42 },
@@ -452,21 +452,21 @@ describe('reservas', () => {
 
   it('fora do expediente, atravessando o fim, em feriado ou dia fechado → 422 outside_hours; período inválido → 422', async () => {
     const id = await recurso(chave);
-    await app.inject({ method: 'POST', url: `/v1/resources/${id}/exceptions`, headers: auth(chave), payload: { date: '2027-05-25', closed: true } });
+    await app.inject({ method: 'POST', url: `/v1/resources/${id}/exceptions`, headers: auth(chave), payload: { date: '2038-05-25', closed: true } });
     const casos = [
       [em('07:00'), em('08:00')],
       [em('11:30'), em('12:30')],
-      [em('09:00', '2027-05-25'), em('10:00', '2027-05-25')], // exceção: fechado
-      [em('09:00', '2027-05-27'), em('10:00', '2027-05-27')], // Corpus Christi é facultativo: abre
-      [em('09:00', '2027-05-29'), em('10:00', '2027-05-29')], // sábado
+      [em('09:00', '2038-05-25'), em('10:00', '2038-05-25')], // exceção: fechado
+      [em('09:00', '2038-05-27'), em('10:00', '2038-05-27')], // Corpus Christi é facultativo: abre
+      [em('09:00', '2038-05-29'), em('10:00', '2038-05-29')], // sábado
     ];
     const codigos = [];
     for (const [starts_at, ends_at] of casos) codigos.push((await reservar(chave, { resource_id: id, starts_at, ends_at })).json().code ?? 'ok');
     expect(codigos).toEqual(['outside_hours', 'outside_hours', 'outside_hours', 'ok', 'outside_hours']);
-    expect((await reservar(chave, { resource_id: id, starts_at: em('09:00', '2027-09-07'), ends_at: em('10:00', '2027-09-07') })).json().code).toBe('outside_hours');
+    expect((await reservar(chave, { resource_id: id, starts_at: em('09:00', '2038-09-07'), ends_at: em('10:00', '2038-09-07') })).json().code).toBe('outside_hours');
     expect((await reservar(chave, { resource_id: id, starts_at: em('10:00'), ends_at: em('09:00') })).json().code).toBe('invalid_range');
-    expect((await reservar(chave, { resource_id: id, starts_at: em('10:00'), ends_at: '2027-05-26T10:00:00-03:00' })).json().code).toBe('invalid_range');
-    expect((await reservar(chave, { resource_id: id, starts_at: '2027-05-24 09:00', ends_at: em('10:00') })).statusCode).toBe(400);
+    expect((await reservar(chave, { resource_id: id, starts_at: em('10:00'), ends_at: '2038-05-26T10:00:00-03:00' })).json().code).toBe('invalid_range');
+    expect((await reservar(chave, { resource_id: id, starts_at: '2038-05-24 09:00', ends_at: em('10:00') })).statusCode).toBe(400);
   });
 
   it('horário que já passou → 422 booking_in_past (criar e mover); tolerância de 5 min', async () => {
@@ -487,7 +487,7 @@ describe('reservas', () => {
 
   it('capacidade é relida depois da trava: aumento feito enquanto a reserva esperava vale', async () => {
     const id = await recurso(chave, { capacity: 1 });
-    const corpo = { resource_id: id, starts_at: em('09:00', '2027-05-31'), ends_at: em('10:00', '2027-05-31') };
+    const corpo = { resource_id: id, starts_at: em('09:00', '2038-05-31'), ends_at: em('10:00', '2038-05-31') };
     expect((await reservar(chave, corpo)).statusCode).toBe(201);
 
     // Outra transação segura a trava do recurso (como uma reserva concorrente em andamento).
@@ -511,7 +511,7 @@ describe('reservas', () => {
   });
 
   it('fechar o dia, trocar o expediente ou desativar espera a reserva em andamento; a reserva seguinte já respeita', async () => {
-    const dia = '2027-06-07'; // segunda-feira
+    const dia = '2038-06-07'; // segunda-feira
     const bloqueios: Array<{ nome: string; pedir: (id: string) => ReturnType<typeof criarRecurso>; codigo: string }> = [
       {
         nome: 'exceção',
@@ -549,9 +549,69 @@ describe('reservas', () => {
     }
   });
 
+  it('feriado criado com uma reserva em andamento espera por ela; a seguinte já encontra o dia fechado', async () => {
+    const dia = '2038-06-08';
+    const { client, key } = await createClient(db, 'Feriado em corrida', ['resources:read', 'resources:write', 'bookings:read', 'bookings:write']);
+    const id = await recurso(key);
+    const emAndamento = await db.connect();
+    let respondeu = false;
+    try {
+      // Como uma reserva que já leu os feriados e ainda não gravou.
+      await emAndamento.query('BEGIN');
+      await lockHolidays(emAndamento, client.id, 'ler');
+      const feriado = app
+        .inject({ method: 'POST', url: '/v1/holidays', headers: auth(key), payload: { date: dia, name: 'Aniversário da loja' } })
+        .then((r) => {
+          respondeu = true;
+          return r;
+        });
+      await new Promise((r) => setTimeout(r, 150));
+      expect(respondeu).toBe(false);
+      // Outro cliente não espera por este.
+      expect((await reservar(chave, { resource_id: await recurso(chave), starts_at: em('09:00', dia), ends_at: em('10:00', dia) })).statusCode).toBe(201);
+      await emAndamento.query('COMMIT');
+      expect((await feriado).statusCode).toBe(201);
+    } finally {
+      emAndamento.release();
+    }
+    expect((await reservar(key, { resource_id: id, starts_at: em('09:00', dia), ends_at: em('10:00', dia) })).json().code).toBe('outside_hours');
+  });
+
+  it('reserva segura a trava dos feriados do cliente até gravar', async () => {
+    const { client, key } = await createClient(db, 'Trava de feriados', ['resources:read', 'resources:write', 'bookings:read', 'bookings:write']);
+    const id = await recurso(key);
+    const feriado = await db.connect();
+    try {
+      await feriado.query('BEGIN');
+      await lockHolidays(feriado, client.id, 'mudar');
+      let respondeu = false;
+      const reserva = reservar(key, { resource_id: id, starts_at: em('09:00'), ends_at: em('10:00') }).then((r) => {
+        respondeu = true;
+        return r;
+      });
+      await new Promise((r) => setTimeout(r, 150));
+      expect(respondeu).toBe(false);
+      await feriado.query("INSERT INTO client_holidays (client_id, date, name) VALUES ($1, '2038-05-24', 'Inauguração')", [client.id]);
+      await feriado.query('COMMIT');
+      expect((await reserva).json().code).toBe('outside_hours');
+    } finally {
+      feriado.release();
+    }
+  });
+
+  it('horário especial em feriado avisa que o dia continua fechado', async () => {
+    const id = await recurso(chave);
+    const criar = (recursoId: string, date: string) =>
+      app.inject({ method: 'POST', url: `/v1/resources/${recursoId}/exceptions`, headers: auth(chave), payload: { date, intervals: [{ start: '09:00', end: '12:00' }] } });
+    expect((await criar(id, '2038-09-07')).json().warning).toContain('2038-09-07 é feriado');
+    expect((await criar(id, '2038-09-08')).json()).not.toHaveProperty('warning');
+    const semExpediente = await recurso(chave, {}, false);
+    expect((await criar(semExpediente, '2038-09-07')).json(), 'sem expediente, a exceção vale').not.toHaveProperty('warning');
+  });
+
   it('recurso sem expediente (como o Torque cria) aceita qualquer horário; desativado → 422', async () => {
     const id = await recurso(chave, { external_ref: 'torque:workshop:9:bay:1' }, false);
-    const r = await reservar(chave, { resource_id: id, starts_at: em('19:00', '2027-09-07'), ends_at: em('20:00', '2027-09-07') });
+    const r = await reservar(chave, { resource_id: id, starts_at: em('19:00', '2038-09-07'), ends_at: em('20:00', '2038-09-07') });
     expect(r.statusCode).toBe(201);
     await app.inject({ method: 'DELETE', url: `/v1/resources/${id}`, headers: auth(chave) });
     expect((await reservar(chave, { resource_id: id, starts_at: em('09:00'), ends_at: em('10:00') })).json().code).toBe('resource_inactive');
@@ -721,7 +781,7 @@ describe('webhooks de reservas', () => {
           method: 'POST',
           url: '/v1/bookings',
           headers: auth(k),
-          payload: { resource_id: recurso, starts_at: '2027-05-24T09:00:00-03:00', ends_at: '2027-05-24T10:00:00-03:00', external_ref: 'torque:workshop:1:bay:1' },
+          payload: { resource_id: recurso, starts_at: '2038-05-24T09:00:00-03:00', ends_at: '2038-05-24T10:00:00-03:00', external_ref: 'torque:workshop:1:bay:1' },
         })
       ).json();
       // Conflito (409) não gera evento: a transação voltou.
@@ -729,10 +789,10 @@ describe('webhooks de reservas', () => {
         method: 'POST',
         url: '/v1/bookings',
         headers: auth(k),
-        payload: { resource_id: recurso, starts_at: '2027-05-24T09:00:00-03:00', ends_at: '2027-05-24T10:00:00-03:00' },
+        payload: { resource_id: recurso, starts_at: '2038-05-24T09:00:00-03:00', ends_at: '2038-05-24T10:00:00-03:00' },
       });
       await app.inject({ method: 'PATCH', url: `/v1/bookings/${reserva.id}`, headers: auth(k), payload: { metadata: { so: 'metadados' } } });
-      await app.inject({ method: 'PATCH', url: `/v1/bookings/${reserva.id}`, headers: auth(k), payload: { starts_at: '2027-05-24T11:00:00-03:00', ends_at: '2027-05-24T12:00:00-03:00' } });
+      await app.inject({ method: 'PATCH', url: `/v1/bookings/${reserva.id}`, headers: auth(k), payload: { starts_at: '2038-05-24T11:00:00-03:00', ends_at: '2038-05-24T12:00:00-03:00' } });
       await app.inject({ method: 'POST', url: `/v1/bookings/${reserva.id}/cancel`, headers: auth(k) });
       await app.inject({ method: 'POST', url: `/v1/bookings/${reserva.id}/cancel`, headers: auth(k) });
 
@@ -748,7 +808,7 @@ describe('webhooks de reservas', () => {
         const corpo = JSON.parse(r.body);
         expect(corpo).toMatchObject({ id: r.headers['x-agenda-delivery'], data: { id: reserva.id, resource_id: recurso, external_ref: 'torque:workshop:1:bay:1' } });
       }
-      expect(JSON.parse(recebidos[1]!.body).data.starts_at).toBe('2027-05-24T11:00:00-03:00');
+      expect(JSON.parse(recebidos[1]!.body).data.starts_at).toBe('2038-05-24T11:00:00-03:00');
       expect(JSON.parse(recebidos[2]!.body).data.status).toBe('cancelled');
 
       // Receptor fora do ar (500): fica pending com attempts=1 e próxima tentativa no futuro.
@@ -758,7 +818,7 @@ describe('webhooks de reservas', () => {
           method: 'POST',
           url: '/v1/bookings',
           headers: auth(k),
-          payload: { resource_id: recurso, starts_at: '2027-05-25T09:00:00-03:00', ends_at: '2027-05-25T10:00:00-03:00' },
+          payload: { resource_id: recurso, starts_at: '2038-05-25T09:00:00-03:00', ends_at: '2038-05-25T10:00:00-03:00' },
         })
       ).json();
       expect(segunda.id).toBeDefined();
@@ -780,7 +840,7 @@ describe('webhooks de reservas', () => {
       // Pendente "órfã" antiga (como as gravadas antes da correção) não pode ocupar o LIMIT.
       await db.query(
         `INSERT INTO webhook_deliveries (webhook_id, event, payload, next_attempt_at)
-         SELECT $1, 'booking.created', '{"created_at":"2027-01-01T00:00:00Z","data":{}}'::jsonb, now() - interval '1 day'
+         SELECT $1, 'booking.created', '{"created_at":"2038-01-01T00:00:00Z","data":{}}'::jsonb, now() - interval '1 day'
            FROM generate_series(1, 3)`,
         [webhookId],
       );
@@ -791,7 +851,7 @@ describe('webhooks de reservas', () => {
         method: 'POST',
         url: '/v1/bookings',
         headers: auth(k),
-        payload: { resource_id: recurso, starts_at: '2027-05-26T09:00:00-03:00', ends_at: '2027-05-26T10:00:00-03:00' },
+        payload: { resource_id: recurso, starts_at: '2038-05-26T09:00:00-03:00', ends_at: '2038-05-26T10:00:00-03:00' },
       });
       // LIMIT 1: com o bug, a órfã mais antiga ocupava a vaga e a rodada voltava 0 para sempre.
       while ((await deliverDue({ db, config }, 1)) > 0);
@@ -829,7 +889,7 @@ describe('webhooks de reservas', () => {
           method: 'POST',
           url: '/v1/bookings',
           headers: auth(key),
-          payload: { resource_id: recurso, starts_at: '2027-05-27T09:00:00-03:00', ends_at: '2027-05-27T10:00:00-03:00' },
+          payload: { resource_id: recurso, starts_at: '2038-05-27T09:00:00-03:00', ends_at: '2038-05-27T10:00:00-03:00' },
         });
       return { key, webhook, reservar };
     };
@@ -959,6 +1019,17 @@ describe('lembretes', () => {
 });
 
 describe('manutenção e limites', () => {
+  it('texto que o PostgreSQL não guarda ou JSON fundo demais → 400, não 500', async () => {
+    const enviar = (payload: string) =>
+      app.inject({ method: 'POST', url: '/v1/resources', headers: auth(chaveA, { 'content-type': 'application/json' }), payload });
+    for (const payload of ['{"name":"a\\u0000b"}', '{"name":"a\\ud800b"}', `{"name":"a","x":${'['.repeat(20_000)}${']'.repeat(20_000)}}`]) {
+      const r = await enviar(payload);
+      expect(r.statusCode, payload.slice(0, 40)).toBe(400);
+      expect(r.json().code).toBe('invalid_request');
+    }
+    expect((await app.inject({ method: 'GET', url: '/v1/resources?external_ref=a%00b', headers: auth(chaveA) })).statusCode).toBe(400);
+  });
+
   it('varredura apaga Idempotency-Key com mais de 24 h em lotes e mantém as recentes (que seguem repetindo)', async () => {
     const { key, client: { id: clientId } } = await createClient(db, 'Varredura', ['resources:read', 'resources:write']);
     for (const chave of ['velha-1', 'velha-2', 'velha-3']) {
@@ -1010,14 +1081,14 @@ describe('manutenção e limites', () => {
     const consulta = (ate: string) =>
       app.inject({
         method: 'GET',
-        url: `/v1/availability?resource=${id}&from=${encodeURIComponent('2027-03-01T00:00:00-03:00')}&to=${encodeURIComponent(ate)}&duration=5`,
+        url: `/v1/availability?resource=${id}&from=${encodeURIComponent('2038-03-01T00:00:00-03:00')}&to=${encodeURIComponent(ate)}&duration=5`,
         headers: auth(chaveA),
       });
-    const grande = await consulta('2027-04-30T00:00:00-03:00'); // 60 dias × 288 horários
+    const grande = await consulta('2038-04-30T00:00:00-03:00'); // 60 dias × 288 horários
     expect(grande.statusCode).toBe(422);
     expect(grande.json().code).toBe('window_too_large');
     expect(grande.json().error.code).toBe('window_too_large');
-    const dia = await consulta('2027-03-02T00:00:00-03:00');
+    const dia = await consulta('2038-03-02T00:00:00-03:00');
     expect(dia.statusCode).toBe(200);
     expect(dia.json().data).toHaveLength(288);
   });
@@ -1028,9 +1099,9 @@ describe('holiday_calendar (driver calendario-api)', () => {
   const feriado = (date: string, kind: string, closed: boolean): RemoteHoliday => ({ date, name: kind, kind, closed });
   // Contrato do GET /v1/holidays do calendario-api (o e2e contra o serviço real roda no CI dele).
   const calendarios: Record<string, RemoteHoliday[]> = {
-    national: [feriado('2027-02-08', 'optional', false), feriado('2027-02-09', 'optional', false), feriado('2027-04-21', 'national', true)],
-    banking: [feriado('2027-02-08', 'banking', true), feriado('2027-02-09', 'banking', true), feriado('2027-04-21', 'national', true)],
-    [PROPRIO]: [feriado('2027-03-10', 'custom_closed', true)],
+    national: [feriado('2038-02-08', 'optional', false), feriado('2038-02-09', 'optional', false), feriado('2038-04-21', 'national', true)],
+    banking: [feriado('2038-02-08', 'banking', true), feriado('2038-02-09', 'banking', true), feriado('2038-04-21', 'national', true)],
+    [PROPRIO]: [feriado('2038-03-10', 'custom_closed', true)],
   };
   let falhar = false;
   const chamadas: Array<{ calendar: string; uf: string | null; year: number }> = [];
@@ -1084,25 +1155,25 @@ describe('holiday_calendar (driver calendario-api)', () => {
   it('banking fecha a segunda e a terça de Carnaval; national (e sem calendário) deixa abertas', async () => {
     const banco = await recursoCal({ holiday_calendar: 'BANKING', uf: 'SP' });
     expect(banco.holiday_calendar).toBe('banking');
-    expect(await diasLivres(banco.id, '2027-02-08', '2027-02-11')).toEqual(['2027-02-10']);
-    expect(chamadas).toContainEqual({ calendar: 'banking', uf: 'SP', year: 2027 });
+    expect(await diasLivres(banco.id, '2038-02-08', '2038-02-11')).toEqual(['2038-02-10']);
+    expect(chamadas).toContainEqual({ calendar: 'banking', uf: 'SP', year: 2038 });
     const nacional = await recursoCal({ holiday_calendar: 'national' });
-    expect(await diasLivres(nacional.id, '2027-02-08', '2027-02-11')).toEqual(['2027-02-08', '2027-02-09', '2027-02-10']);
+    expect(await diasLivres(nacional.id, '2038-02-08', '2038-02-11')).toEqual(['2038-02-08', '2038-02-09', '2038-02-10']);
     // Ponto facultativo do serviço fecha com closed_on_optional_holidays, como nos feriados embutidos.
     const fechaFacultativo = await recursoCal({ holiday_calendar: 'national', closed_on_optional_holidays: true });
-    expect(await diasLivres(fechaFacultativo.id, '2027-02-08', '2027-02-11')).toEqual(['2027-02-10']);
+    expect(await diasLivres(fechaFacultativo.id, '2038-02-08', '2038-02-11')).toEqual(['2038-02-10']);
     const embutido = await recursoCal({});
-    expect(await diasLivres(embutido.id, '2027-02-08', '2027-02-11')).toEqual(['2027-02-08', '2027-02-09', '2027-02-10']);
+    expect(await diasLivres(embutido.id, '2038-02-08', '2038-02-11')).toEqual(['2038-02-08', '2038-02-09', '2038-02-10']);
   });
 
   it('reserva no Carnaval de recurso banking → 422 outside_hours; na quarta de Cinzas passa', async () => {
     const { id } = await recursoCal({ holiday_calendar: 'banking' });
     const reservar = (dia: string) =>
       pedir({ method: 'POST', url: '/v1/bookings', payload: { resource_id: id, starts_at: `${dia}T10:00:00-03:00`, ends_at: `${dia}T11:00:00-03:00` } });
-    const carnaval = await reservar('2027-02-09');
+    const carnaval = await reservar('2038-02-09');
     expect(carnaval.statusCode).toBe(422);
     expect(carnaval.json().code).toBe('outside_hours');
-    expect((await reservar('2027-02-10')).statusCode).toBe(201);
+    expect((await reservar('2038-02-10')).statusCode).toBe(201);
   });
 
   it('calendário próprio: precisa existir no serviço; feriados do cliente continuam valendo', async () => {
@@ -1110,19 +1181,19 @@ describe('holiday_calendar (driver calendario-api)', () => {
     expect(inexistente.statusCode).toBe(422);
     expect(inexistente.json().code).toBe('holiday_calendar_not_found');
     const { id } = await recursoCal({ holiday_calendar: PROPRIO });
-    expect((await pedir({ method: 'POST', url: '/v1/holidays', payload: { date: '2027-03-11', name: 'Aniversário da cidade' } })).statusCode).toBe(201);
-    expect(await diasLivres(id, '2027-03-08', '2027-03-13')).toEqual(['2027-03-08', '2027-03-09', '2027-03-12']);
+    expect((await pedir({ method: 'POST', url: '/v1/holidays', payload: { date: '2038-03-11', name: 'Aniversário da cidade' } })).statusCode).toBe(201);
+    expect(await diasLivres(id, '2038-03-08', '2038-03-13')).toEqual(['2038-03-08', '2038-03-09', '2038-03-12']);
     // Com calendário do serviço, os nacionais/estaduais embutidos não entram (o serviço já os herda na base);
     // este calendário falso não tem 21/04, então o dia abre.
-    expect(await diasLivres(id, '2027-04-21', '2027-04-22')).toEqual(['2027-04-21']);
+    expect(await diasLivres(id, '2038-04-21', '2038-04-22')).toEqual(['2038-04-21']);
   });
 
   it('calendario-api fora do ar → fail-open com os feriados embutidos (Tiradentes fecha, Carnaval abre)', async () => {
     const { id } = await recursoCal({ holiday_calendar: 'banking' });
     falhar = true;
     try {
-      expect(await diasLivres(id, '2027-02-08', '2027-02-11')).toEqual(['2027-02-08', '2027-02-09', '2027-02-10']);
-      expect(await diasLivres(id, '2027-04-20', '2027-04-23')).toEqual(['2027-04-20', '2027-04-22']);
+      expect(await diasLivres(id, '2038-02-08', '2038-02-11')).toEqual(['2038-02-08', '2038-02-09', '2038-02-10']);
+      expect(await diasLivres(id, '2038-04-20', '2038-04-23')).toEqual(['2038-04-20', '2038-04-22']);
       // Trocar para calendário próprio sem conseguir conferir → 503 (não grava às cegas).
       const patch = await pedir({ method: 'PATCH', url: `/v1/resources/${id}`, payload: { holiday_calendar: PROPRIO } });
       expect(patch.statusCode).toBe(503);
@@ -1152,7 +1223,7 @@ describe('holiday_calendar (driver calendario-api)', () => {
           method: 'POST',
           url: '/v1/bookings',
           headers: auth(k),
-          payload: { resource_id: id, starts_at: '2027-06-14T09:00:00-03:00', ends_at: '2027-06-14T10:00:00-03:00' },
+          payload: { resource_id: id, starts_at: '2038-06-14T09:00:00-03:00', ends_at: '2038-06-14T10:00:00-03:00' },
         }),
       );
       for (let i = 0; i < 200 && esperando < 12; i++) await new Promise((r) => setTimeout(r, 10));
@@ -1169,7 +1240,7 @@ describe('holiday_calendar (driver calendario-api)', () => {
         method: 'PATCH',
         url: `/v1/bookings/${primeira.id}`,
         headers: auth(k),
-        payload: { starts_at: '2027-06-14T10:00:00-03:00', ends_at: '2027-06-14T11:00:00-03:00' },
+        payload: { starts_at: '2038-06-14T10:00:00-03:00', ends_at: '2038-06-14T11:00:00-03:00' },
       });
       expect(mover.statusCode).toBe(200);
       expect(esperando).toBe(13);
@@ -1184,13 +1255,23 @@ describe('holiday_calendar (driver calendario-api)', () => {
     const limpo = await pedir({ method: 'PATCH', url: `/v1/resources/${id}`, payload: { holiday_calendar: null } });
     expect(limpo.statusCode).toBe(200);
     expect(limpo.json().holiday_calendar).toBeNull();
-    expect(await diasLivres(id, '2027-02-08', '2027-02-11')).toEqual(['2027-02-08', '2027-02-09', '2027-02-10']);
+    expect(await diasLivres(id, '2038-02-08', '2038-02-11')).toEqual(['2038-02-08', '2038-02-09', '2038-02-10']);
     const proprio = await pedir({ method: 'PATCH', url: `/v1/resources/${id}`, payload: { holiday_calendar: PROPRIO } });
     expect(proprio.json().holiday_calendar).toBe(PROPRIO);
   });
 });
 
 describe('contrato OpenAPI', () => {
+  it('erros comuns documentados; 413 e 415 só onde há corpo; 503 só onde o calendário é conferido', () => {
+    const { paths } = app.swagger() as unknown as { paths: Record<string, Record<string, { responses: Record<string, unknown> }>> };
+    const status = (rota: string, metodo: string) => Object.keys(paths[rota]![metodo]!.responses);
+    expect(status('/v1/resources', 'post')).toEqual(expect.arrayContaining(['400', '413', '415', '422', '500', '503']));
+    expect(status('/v1/resources/{id}', 'patch')).toContain('503');
+    expect(status('/v1/bookings', 'post')).not.toContain('503');
+    expect(status('/v1/bookings', 'get')).toContain('500');
+    expect(status('/v1/bookings', 'get')).not.toContain('413');
+  });
+
   // Último bloco do arquivo: o vitest roda os testes na ordem, então aqui a suíte inteira já passou pelo app.
   it('toda resposta 2xx JSON da suíte bate com o schema documentado', () => {
     expect(contrato.violacoes).toEqual([]);

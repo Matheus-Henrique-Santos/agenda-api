@@ -6,7 +6,7 @@ import { z } from 'zod';
 import type { Deps } from '../app.js';
 import { authenticate, requireScope } from '../auth.js';
 import { fitsSchedule, maxConcurrent } from '../availability.js';
-import { inTransaction, lockResource } from '../db.js';
+import { inTransaction, lockHolidays, lockResource } from '../db.js';
 import type { HolidayProvider } from '../holiday-provider.js';
 import { readIdempotencyKey, runIdempotent } from '../idempotency.js';
 import { ProblemError } from '../problem.js';
@@ -117,6 +117,7 @@ async function bookingOf(tx: Executor, clientId: string, id: string, lock = fals
  */
 async function lockedResourceOf(tx: Executor, clientId: string, id: string): Promise<ResourceRow> {
   const recurso = await resourceOf(tx, clientId, id);
+  await lockHolidays(tx, clientId, 'ler');
   await lockResource(tx, recurso.id);
   return resourceOf(tx, clientId, recurso.id);
 }

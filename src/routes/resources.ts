@@ -7,6 +7,7 @@ import { authenticate, requireScope } from '../auth.js';
 import { inTransaction, lockResource } from '../db.js';
 import { readIdempotencyKey, runIdempotent } from '../idempotency.js';
 import { ProblemError } from '../problem.js';
+import { avisoDeFeriados, closedByHoliday } from '../schedule.js';
 import { HOLIDAY_CALENDAR, HolidayProviderError, type HolidayProvider } from '../holiday-provider.js';
 import { isUf, UFS } from '../holidays.js';
 import { findIntervalProblem, formatClock, isCalendarDate, isIanaTimeZone, parseClock, type Interval } from '../time.js';
@@ -416,7 +417,12 @@ export function resourcesRoutes({ db, holidays }: Deps): FastifyPluginAsync {
               [recurso.id, date, closed, JSON.stringify(lista.sort((a, b) => a.start - b.start)), reason ?? null],
             );
           });
-          return reply.code(201).send(presentException(rows[0]!));
+          const semEfeito =
+            !closed && (await closedByHoliday(db, request.client.id, recurso, date, { holidays, onHolidayFallback: avisoDeFeriados(request) }));
+          return reply.code(201).send({
+            ...presentException(rows[0]!),
+            ...(semEfeito && { warning: `${date} é feriado para este recurso: o dia continua fechado e o horário especial não o abre.` }),
+          });
         } catch (erro) {
           if (isUniqueViolation(erro, 'resource_exceptions_resource_id_date_key')) {
             throw new ProblemError(409, 'exception_exists', `Já existe uma exceção em ${date} para este recurso; apague-a antes de criar outra.`);

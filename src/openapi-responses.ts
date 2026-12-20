@@ -46,6 +46,10 @@ const Excecao = z.strictObject({
   created_at: instante,
 });
 
+const ExcecaoCriada = Excecao.extend({
+  warning: z.string().optional().describe('Só quando o horário especial cai num feriado que fecha o recurso: o dia continua fechado'),
+});
+
 const Feriado = z.strictObject({
   id: z.string().optional().describe('Só nos feriados do cliente'),
   date: z.string().describe('AAAA-MM-DD'),
@@ -123,7 +127,7 @@ export const RESPOSTAS: Record<string, Record<string, Resposta>> = {
   'GET /v1/resources/:id/hours': { 200: { description: 'Expediente semanal', schema: Expediente } },
   'PUT /v1/resources/:id/hours': { 200: { description: 'Expediente semanal substituído', schema: Expediente } },
   'GET /v1/resources/:id/exceptions': { 200: { description: 'Exceções do recurso', schema: lista(Excecao) } },
-  'POST /v1/resources/:id/exceptions': { 201: { description: 'Exceção criada (dia fechado ou horário especial)', schema: Excecao } },
+  'POST /v1/resources/:id/exceptions': { 201: { description: 'Exceção criada (dia fechado ou horário especial)', schema: ExcecaoCriada } },
   'DELETE /v1/resources/:id/exceptions/:exceptionId': { 204: { description: 'Exceção removida' } },
   'GET /v1/holidays': { 200: { description: 'Feriados nacionais, estaduais (com ?uf) e do cliente no ano', schema: lista(Feriado) } },
   'POST /v1/holidays': { 201: { description: 'Feriado do cliente criado', schema: FeriadoDoCliente } },

@@ -46,6 +46,16 @@ export async function lockResource(tx: Pick<pg.PoolClient, 'query'>, resourceId:
   await tx.query("SELECT pg_advisory_xact_lock(hashtextextended('agenda:resource:' || $1, 0))", [resourceId]);
 }
 
+/**
+ * Feriado do cliente × reservas em andamento. Cada reserva pega a trava compartilhada do cliente antes da do recurso;
+ * criar feriado pega a exclusiva. Assim o feriado espera as reservas que já tinham lido os dias fechados, e as
+ * seguintes já o enxergam, sem travar recurso por recurso.
+ */
+export async function lockHolidays(tx: Pick<pg.PoolClient, 'query'>, clientId: string, modo: 'ler' | 'mudar'): Promise<void> {
+  const funcao = modo === 'ler' ? 'pg_advisory_xact_lock_shared' : 'pg_advisory_xact_lock';
+  await tx.query(`SELECT ${funcao}(hashtextextended('agenda:holidays:' || $1, 0))`, [clientId]);
+}
+
 /** Aplica, em ordem e uma única vez, os arquivos migrations/NNN_*.sql. */
 export async function migrate(db: Db): Promise<string[]> {
   const cliente = await db.connect();

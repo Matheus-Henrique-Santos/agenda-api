@@ -166,17 +166,17 @@ jobs:
           J='content-type: application/json'
           box=$(curl -fsS localhost:8110/v1/resources -H "$H" -H "$J" -d '{"name":"Box reservas"}' | jq -r .id)
           curl -fsS -X PUT "localhost:8110/v1/resources/$box/hours" -H "$H" -H "$J" -d '{"hours":[{"weekday":1,"start":"08:00","end":"12:00"}]}' > /dev/null
-          corpo="{\"resource_id\":\"$box\",\"starts_at\":\"2027-05-24T09:00:00-03:00\",\"ends_at\":\"2027-05-24T10:00:00-03:00\",\"external_ref\":\"torque:workshop:1:bay:1\",\"metadata\":{\"service_order_id\":7}}"
+          corpo="{\"resource_id\":\"$box\",\"starts_at\":\"2038-05-24T09:00:00-03:00\",\"ends_at\":\"2038-05-24T10:00:00-03:00\",\"external_ref\":\"torque:workshop:1:bay:1\",\"metadata\":{\"service_order_id\":7}}"
           test "$(curl -s -o b1.json -w '%{http_code}' localhost:8110/v1/bookings -H "$H" -H "$J" -H 'Idempotency-Key: torque-1-booking-7' -d "$corpo")" = 201
           test "$(curl -s -o b2.json -w '%{http_code}' localhost:8110/v1/bookings -H "$H" -H "$J" -H 'Idempotency-Key: torque-1-booking-7' -d "$corpo")" = 200
           test "$(jq -r .id b1.json)" = "$(jq -r .id b2.json)"
           reserva=$(jq -r .id b1.json)
           test "$(curl -s -o err.json -w '%{http_code}' localhost:8110/v1/bookings -H "$H" -H "$J" -d "$corpo")" = 409
           jq -e '.code == "slot_unavailable" and .error.code == "slot_unavailable"' err.json
-          livres() { curl -fsS "localhost:8110/v1/availability?resource=$box&duration=60&from=2027-05-24T08:00:00-03:00&to=2027-05-24T12:00:00-03:00" -H "$H" | jq -c '[.data[].starts_at[11:16]]'; }
+          livres() { curl -fsS "localhost:8110/v1/availability?resource=$box&duration=60&from=2038-05-24T08:00:00-03:00&to=2038-05-24T12:00:00-03:00" -H "$H" | jq -c '[.data[].starts_at[11:16]]'; }
           test "$(livres)" = '["08:00","10:00","10:15","10:30","10:45","11:00"]'
           curl -fsS -X PATCH "localhost:8110/v1/bookings/$reserva" -H "$H" -H "$J" \
-            -d "{\"resource_id\":\"$box\",\"starts_at\":\"2027-05-24T11:00:00-03:00\",\"ends_at\":\"2027-05-24T12:00:00-03:00\"}" | jq -e '.starts_at == "2027-05-24T11:00:00-03:00"'
+            -d "{\"resource_id\":\"$box\",\"starts_at\":\"2038-05-24T11:00:00-03:00\",\"ends_at\":\"2038-05-24T12:00:00-03:00\"}" | jq -e '.starts_at == "2038-05-24T11:00:00-03:00"'
           # Cancelar sem corpo (controlador_agendas) e com corpo JSON vazio: 200 nas duas vezes.
           curl -fsS -X POST "localhost:8110/v1/bookings/$reserva/cancel" -H "$H" | jq -e '.status == "cancelled"'
           curl -fsS -X POST "localhost:8110/v1/bookings/$reserva/cancel" -H "$H" -H "$J" | jq -e '.status == "cancelled"'
@@ -185,7 +185,7 @@ jobs:
           wh=$(curl -fsS localhost:8110/v1/webhooks -H "$H" -H "$J" -d '{"url":"http://127.0.0.1:9/agenda"}' | tee wh.json | jq -r .id)
           jq -e '.secret | startswith("whsec_")' wh.json
           curl -fsS localhost:8110/v1/bookings -H "$H" -H "$J" \
-            -d "{\"resource_id\":\"$box\",\"starts_at\":\"2027-05-24T08:00:00-03:00\",\"ends_at\":\"2027-05-24T09:00:00-03:00\"}" > /dev/null
+            -d "{\"resource_id\":\"$box\",\"starts_at\":\"2038-05-24T08:00:00-03:00\",\"ends_at\":\"2038-05-24T09:00:00-03:00\"}" > /dev/null
           # Receptor inexistente: a entrega falha, fica registrada e é reagendada (o laço do serve roda sozinho).
           for _ in $(seq 1 20); do
             [ "$(curl -fsS "localhost:8110/v1/webhooks/$wh/deliveries" -H "$H" | jq '.data[0].attempts')" -ge 1 ] && break
@@ -215,10 +215,10 @@ jobs:
           segredo=$(jq -r .secret wh.json)
           sala=$(curl -fsS localhost:8110/v1/resources -H "$H" -H "$J" -d '{"name":"Sala e2e","external_ref":"e2e:sala:1"}' | jq -r .id)
           curl -fsS -X PUT "localhost:8110/v1/resources/$sala/hours" -H "$H" -H "$J" -d '{"hours":[{"weekday":2,"start":"08:00","end":"10:00"}]}' > /dev/null
-          inicio=$(curl -fsS "localhost:8110/v1/availability?resource=$sala&duration=30&from=2027-06-01T00:00:00-03:00&to=2027-06-02T00:00:00-03:00" -H "$H" | jq -r '.data[0].starts_at')
-          test "$inicio" = 2027-06-01T08:00:00-03:00
+          inicio=$(curl -fsS "localhost:8110/v1/availability?resource=$sala&duration=30&from=2038-06-01T00:00:00-03:00&to=2027-06-02T00:00:00-03:00" -H "$H" | jq -r '.data[0].starts_at')
+          test "$inicio" = 2038-06-01T08:00:00-03:00
           reserva=$(curl -fsS localhost:8110/v1/bookings -H "$H" -H "$J" -H 'Idempotency-Key: e2e-1' \
-            -d "{\"resource_id\":\"$sala\",\"starts_at\":\"$inicio\",\"ends_at\":\"2027-06-01T08:30:00-03:00\",\"external_ref\":\"e2e-1\"}" | jq -r .id)
+            -d "{\"resource_id\":\"$sala\",\"starts_at\":\"$inicio\",\"ends_at\":\"2038-06-01T08:30:00-03:00\",\"external_ref\":\"e2e-1\"}" | jq -r .id)
           for _ in $(seq 1 40); do
             docker logs receptor 2>/dev/null | grep -q '"sig"' && break
             sleep 0.5
