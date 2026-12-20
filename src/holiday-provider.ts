@@ -88,8 +88,14 @@ export class CalendarioApiProvider implements HolidayProvider {
     } catch (erro) {
       // "Não existe" não fica guardado: o calendário pode ser criado lá em seguida.
       if (erro instanceof HolidayProviderError && !erro.notFound) {
+        const espera = this.now() + (this.opcoes.failureSeconds ?? 15) * 1000;
+        // O último calendário lido vale mais que os feriados embutidos: uma falha não abre o Carnaval do banco.
+        if (guardada) {
+          guardada.validoAte = espera;
+          return guardada.data;
+        }
         if (this.falhas.size >= MAX_ENTRADAS) this.falhas.delete(this.falhas.keys().next().value!);
-        this.falhas.set(chave, { erro, ate: this.now() + (this.opcoes.failureSeconds ?? 15) * 1000 });
+        this.falhas.set(chave, { erro, ate: espera });
       }
       throw erro;
     }

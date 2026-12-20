@@ -196,6 +196,20 @@ describe('CalendarioApiProvider (contrato do GET /v1/holidays do calendario-api)
     expect(await p.holidays(proprio, null, 2027)).toHaveLength(2);
   });
 
+  it('serviço fora com calendário já lido: segue valendo o último, e volta a conferir depois da espera', async () => {
+    let agora = 0;
+    const { pedidos, fetchFalso } = servidorFalso([json(corpo), () => new Response('{}', { status: 503 }), json({ holidays: [] })]);
+    const p = new CalendarioApiProvider({ baseUrl: 'http://cal', apiKey: 'k', cacheSeconds: 60, failureSeconds: 15, fetch: fetchFalso, now: () => agora });
+    const lida = await p.holidays('banking', null, 2027);
+    agora = 61_000;
+    expect(await p.holidays('banking', null, 2027)).toEqual(lida);
+    agora = 70_000;
+    expect(await p.holidays('banking', null, 2027)).toEqual(lida);
+    expect(pedidos).toHaveLength(2);
+    agora = 77_000;
+    expect(await p.holidays('banking', null, 2027)).toEqual([]);
+  });
+
   it('dias fechados: closed sempre; facultativo só com closed_on_optional_holidays', () => {
     const lista = [
       { date: '2027-02-08', name: 'Carnaval', kind: 'optional', closed: false },

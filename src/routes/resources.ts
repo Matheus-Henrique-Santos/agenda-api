@@ -433,7 +433,10 @@ export function resourcesRoutes({ db, holidays }: Deps): FastifyPluginAsync {
         const recurso = await owned(db, request.client.id, request.params.id);
         const id = request.params.exceptionId;
         const { rowCount } = UUID.test(id)
-          ? await db.query('DELETE FROM resource_exceptions WHERE id = $1 AND resource_id = $2', [id, recurso.id])
+          ? await inTransaction(db, async (tx) => {
+              await lockResource(tx, recurso.id);
+              return tx.query('DELETE FROM resource_exceptions WHERE id = $1 AND resource_id = $2', [id, recurso.id]);
+            })
           : { rowCount: 0 };
         if (!rowCount) throw new ProblemError(404, 'exception_not_found', 'Exceção não encontrada.');
         return reply.code(204).send();
