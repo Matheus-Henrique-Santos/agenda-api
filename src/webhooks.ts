@@ -8,6 +8,9 @@ export const WEBHOOK_EVENTS = ['booking.created', 'booking.moved', 'booking.canc
 export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number];
 export const MAX_DELIVERY_ATTEMPTS = 8;
 const TIMEOUT_MS = 10_000;
+/** Entregas ao mesmo tempo no processo e, dentro delas, quantas podem ser de um mesmo webhook. */
+const MAX_IN_FLIGHT = 50;
+export const MAX_IN_FLIGHT_PER_WEBHOOK = 5;
 
 /** Rede privada só é aceita fora de produção (dev/testes com receptor local) ou se liberada explicitamente. */
 export function webhooksAllowPrivate(config: Pick<Config, 'APP_ENV' | 'WEBHOOKS_ALLOW_PRIVATE'>): boolean {
@@ -56,6 +59,7 @@ export function deliveryBody(id: string, event: string, payload: { created_at: s
 
 interface DeliveryRow {
   id: string;
+  webhook_id: string;
   event: string;
   payload: { created_at: string; data: unknown };
   attempts: number;
@@ -63,75 +67,116 @@ interface DeliveryRow {
   secret: string;
 }
 
-/** Pega até `limite` entregas vencidas (SKIP LOCKED: vários processos não enviam a mesma) e tenta cada uma. */
-export async function deliverDue(
-  deps: { db: Db; config: Pick<Config, 'APP_ENV' | 'WEBHOOKS_ALLOW_PRIVATE'> },
-  limite = 20,
-  agora: () => number = Date.now,
-): Promise<number> {
-  const { rows } = await deps.db.query<DeliveryRow>(
+type DeliveryDeps = { db: Db; config: Pick<Config, 'APP_ENV' | 'WEBHOOKS_ALLOW_PRIVATE'> };
+
+/**
+ * Reserva até `limite` entregas vencidas (SKIP LOCKED: vários processos não enviam a mesma), no máximo
+ * MAX_IN_FLIGHT_PER_WEBHOOK por webhook, descontadas as que ele já tem em andamento. Assim um receptor que não
+ * responde ocupa só as vagas dele. Se o processo cair no meio, a entrega volta a vencer em 5 minutos.
+ */
+async function claimDue(db: Db, limite: number, emAndamento: Record<string, number> = {}): Promise<DeliveryRow[]> {
+  const { rows } = await db.query<DeliveryRow>(
     `UPDATE webhook_deliveries d SET attempts = d.attempts + 1, next_attempt_at = now() + interval '5 minutes'
        FROM webhooks w
       WHERE d.webhook_id = w.id
-        AND w.active
-        AND d.id IN (SELECT p.id FROM webhook_deliveries p JOIN webhooks pw ON pw.id = p.webhook_id AND pw.active
-                      WHERE p.status = 'pending' AND p.next_attempt_at <= now()
-                      ORDER BY p.next_attempt_at FOR UPDATE OF p SKIP LOCKED LIMIT $1)
-      RETURNING d.id, d.event, d.payload, d.attempts, w.url, w.secret`,
-    [limite],
+        AND d.id IN (SELECT vencida.id
+                       FROM webhooks ativo
+                      CROSS JOIN LATERAL (
+                            SELECT p.id, p.next_attempt_at FROM webhook_deliveries p
+                             WHERE p.webhook_id = ativo.id AND p.status = 'pending' AND p.next_attempt_at <= now()
+                             ORDER BY p.next_attempt_at
+                             LIMIT GREATEST($2::int - COALESCE(($3::jsonb ->> ativo.id::text)::int, 0), 0)
+                               FOR UPDATE SKIP LOCKED) vencida
+                      WHERE ativo.active
+                      ORDER BY vencida.next_attempt_at LIMIT $1)
+      RETURNING d.id, d.webhook_id, d.event, d.payload, d.attempts, w.url, w.secret`,
+    [limite, MAX_IN_FLIGHT_PER_WEBHOOK, JSON.stringify(emAndamento)],
   );
-  await Promise.all(
-    rows.map(async (entrega) => {
-      const corpo = deliveryBody(entrega.id, entrega.event, entrega.payload);
-      let status: number | null = null;
-      let erro: string | null = null;
-      try {
-        status = await postJson(
-          entrega.url,
-          {
-            'content-type': 'application/json',
-            'user-agent': 'agenda-api-webhooks',
-            'x-agenda-event': entrega.event,
-            'x-agenda-delivery': entrega.id,
-            'x-agenda-signature': sign(entrega.secret, corpo, Math.floor(agora() / 1000)),
-          },
-          corpo,
-          { timeoutMs: TIMEOUT_MS, allowPrivate: webhooksAllowPrivate(deps.config) },
-        );
-      } catch (e) {
-        erro = describeNetworkError(e);
-      }
-      if (status !== null && status >= 200 && status < 300) {
-        await deps.db.query(
-          "UPDATE webhook_deliveries SET status = 'delivered', delivered_at = now(), last_status = $2, last_error = NULL WHERE id = $1",
-          [entrega.id, status],
-        );
-        return;
-      }
-      const esgotou = entrega.attempts >= MAX_DELIVERY_ATTEMPTS;
-      await deps.db.query(
-        `UPDATE webhook_deliveries
-            SET status = $2, last_status = $3, last_error = $4, next_attempt_at = now() + make_interval(secs => $5)
-          WHERE id = $1`,
-        [entrega.id, esgotou ? 'failed' : 'pending', status, erro ?? `HTTP ${status}`, backoffSeconds(entrega.attempts)],
-      );
-    }),
-  );
-  return rows.length;
+  return rows;
 }
 
-/** Laço de entrega do processo `serve`; devolve a função que para o laço (espera a rodada em andamento). */
-export function startDeliveryLoop(deps: Parameters<typeof deliverDue>[0], intervaloMs: number, log: (m: string, e: unknown) => void): () => Promise<void> {
+/** Envia uma entrega reservada e grava o resultado: entregue, nova tentativa ou desistência. */
+async function deliver(deps: DeliveryDeps, entrega: DeliveryRow, agora: () => number = Date.now): Promise<void> {
+  const corpo = deliveryBody(entrega.id, entrega.event, entrega.payload);
+  let status: number | null = null;
+  let erro: string | null = null;
+  try {
+    status = await postJson(
+      entrega.url,
+      {
+        'content-type': 'application/json',
+        'user-agent': 'agenda-api-webhooks',
+        'x-agenda-event': entrega.event,
+        'x-agenda-delivery': entrega.id,
+        'x-agenda-signature': sign(entrega.secret, corpo, Math.floor(agora() / 1000)),
+      },
+      corpo,
+      { timeoutMs: TIMEOUT_MS, allowPrivate: webhooksAllowPrivate(deps.config) },
+    );
+  } catch (e) {
+    erro = describeNetworkError(e);
+  }
+  if (status !== null && status >= 200 && status < 300) {
+    await deps.db.query(
+      "UPDATE webhook_deliveries SET status = 'delivered', delivered_at = now(), last_status = $2, last_error = NULL WHERE id = $1",
+      [entrega.id, status],
+    );
+    return;
+  }
+  const esgotou = entrega.attempts >= MAX_DELIVERY_ATTEMPTS;
+  await deps.db.query(
+    `UPDATE webhook_deliveries
+        SET status = $2, last_status = $3, last_error = $4, next_attempt_at = now() + make_interval(secs => $5)
+      WHERE id = $1`,
+    [entrega.id, esgotou ? 'failed' : 'pending', status, erro ?? `HTTP ${status}`, backoffSeconds(entrega.attempts)],
+  );
+}
+
+/** Uma rodada: reserva até `limite` entregas vencidas, tenta todas e devolve quantas foram. */
+export async function deliverDue(deps: DeliveryDeps, limite = 20, agora: () => number = Date.now): Promise<number> {
+  const entregas = await claimDue(deps.db, limite);
+  await Promise.all(entregas.map((entrega) => deliver(deps, entrega, agora)));
+  return entregas.length;
+}
+
+/**
+ * Laço de entrega do processo `serve`: cada vaga que abre é preenchida na hora, sem esperar a entrega mais lenta.
+ * Devolve a função que para o laço (espera as entregas em andamento).
+ */
+export function startDeliveryLoop(deps: DeliveryDeps, intervaloMs: number, log: (m: string, e: unknown) => void): () => Promise<void> {
   let parado = false;
+  const emAndamento = new Map<Promise<void>, string>();
+
+  const preencherVagas = async (): Promise<number> => {
+    const vagas = MAX_IN_FLIGHT - emAndamento.size;
+    if (vagas <= 0) return 0;
+    const porWebhook: Record<string, number> = {};
+    for (const id of emAndamento.values()) porWebhook[id] = (porWebhook[id] ?? 0) + 1;
+    const entregas = await claimDue(deps.db, vagas, porWebhook);
+    for (const entrega of entregas) {
+      const envio: Promise<void> = deliver(deps, entrega)
+        .catch((erro) => log('falha ao gravar a entrega de um webhook', erro))
+        .finally(() => emAndamento.delete(envio));
+      emAndamento.set(envio, entrega.webhook_id);
+    }
+    return entregas.length;
+  };
+
   const ciclo = (async () => {
     while (!parado) {
+      let novas = 0;
       try {
-        while (!parado && (await deliverDue(deps)) > 0);
+        novas = await preencherVagas();
       } catch (erro) {
         log('falha ao entregar webhooks', erro);
       }
-      await new Promise((r) => setTimeout(r, intervaloMs));
+      if (novas > 0) continue;
+      let timer: NodeJS.Timeout | undefined;
+      const intervalo = new Promise<void>((r) => (timer = setTimeout(r, intervaloMs)));
+      await Promise.race([intervalo, ...emAndamento.keys()]);
+      clearTimeout(timer);
     }
+    await Promise.all(emAndamento.keys());
   })();
   return async () => {
     parado = true;

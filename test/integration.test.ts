@@ -8,7 +8,7 @@ import { createClient, seedDevClient } from '../src/clients.js';
 import { loadConfig } from '../src/config.js';
 import { createPool, migrate, type Db } from '../src/db.js';
 import { DEV_KEY } from '../src/keys.js';
-import { deliverDue, sign } from '../src/webhooks.js';
+import { deliverDue, MAX_IN_FLIGHT_PER_WEBHOOK, sign, startDeliveryLoop } from '../src/webhooks.js';
 import { emitDueReminders } from '../src/reminders.js';
 import { sweepIdempotencyKeys } from '../src/idempotency.js';
 import { vigiarContrato } from './contract.js';
@@ -713,6 +713,56 @@ describe('webhooks de reservas', () => {
       expect(novo.id).not.toBe(webhookId);
     } finally {
       receptor.close();
+    }
+  });
+
+  it('receptor que não responde só ocupa as vagas dele: o webhook de outro cliente sai na hora', async () => {
+    let abertas = 0;
+    const mudo = createServer(() => void abertas++); // aceita e nunca responde
+    const recebidos: string[] = [];
+    const saudavel = createServer((req, res) => {
+      recebidos.push(String(req.headers['x-agenda-event']));
+      req.resume();
+      res.writeHead(200).end();
+    });
+    const urlDe = async (servidor: typeof mudo) => {
+      await new Promise<void>((ok) => servidor.listen(0, '127.0.0.1', ok));
+      return `http://127.0.0.1:${(servidor.address() as AddressInfo).port}/agenda`;
+    };
+    const config = loadConfig({ DATABASE_URL: pg.getConnectionUri(), APP_ENV: 'test' });
+    const cliente = async (nome: string, url: string) => {
+      const { key } = await createClient(db, nome, ['resources:read', 'resources:write', 'bookings:read', 'bookings:write', 'webhooks:manage']);
+      const webhook = (await app.inject({ method: 'POST', url: '/v1/webhooks', headers: auth(key), payload: { url } })).json().id as string;
+      const recurso = (await criarRecurso(key, { name: 'Box', capacity: 100 })).json().id as string;
+      const reservar = () =>
+        app.inject({
+          method: 'POST',
+          url: '/v1/bookings',
+          headers: auth(key),
+          payload: { resource_id: recurso, starts_at: '2027-05-27T09:00:00-03:00', ends_at: '2027-05-27T10:00:00-03:00' },
+        });
+      return { key, webhook, reservar };
+    };
+    const a = await cliente('Receptor mudo', await urlDe(mudo));
+    const b = await cliente('Receptor saudável', await urlDe(saudavel));
+    for (let i = 0; i < 60; i++) expect((await a.reservar()).statusCode).toBe(201);
+
+    const parar = startDeliveryLoop({ db, config }, 50, () => undefined);
+    const esperar = async (pronto: () => boolean) => {
+      for (let i = 0; i < 150 && !pronto(); i++) await new Promise((r) => setTimeout(r, 20));
+    };
+    try {
+      await esperar(() => abertas >= MAX_IN_FLIGHT_PER_WEBHOOK);
+      for (let i = 0; i < 12; i++) await b.reservar();
+      await esperar(() => recebidos.length >= 12);
+      expect(recebidos).toEqual(Array(12).fill('booking.created'));
+      expect(abertas, 'o receptor mudo não passa do teto dele').toBe(MAX_IN_FLIGHT_PER_WEBHOOK);
+    } finally {
+      await app.inject({ method: 'DELETE', url: `/v1/webhooks/${a.webhook}`, headers: auth(a.key) });
+      mudo.closeAllConnections();
+      mudo.close();
+      await parar();
+      saudavel.close();
     }
   });
 
