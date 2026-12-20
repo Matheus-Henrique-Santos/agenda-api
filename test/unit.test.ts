@@ -208,6 +208,12 @@ describe('CalendarioApiProvider (contrato do GET /v1/holidays do calendario-api)
     expect(pedidos).toHaveLength(2);
     agora = 77_000;
     expect(await p.holidays('banking', null, 2027)).toEqual([]);
+
+    // Cache desligado: resposta antiga não vale, a falha aparece e a agenda usa os feriados embutidos.
+    const semCache = servidorFalso([json(corpo), () => new Response('{}', { status: 503 })]);
+    const q = new CalendarioApiProvider({ baseUrl: 'http://cal', apiKey: 'k', cacheSeconds: 0, fetch: semCache.fetchFalso, now: () => agora });
+    await q.holidays('banking', null, 2027);
+    await expect(q.holidays('banking', null, 2027)).rejects.toThrow(/503/);
   });
 
   it('dias fechados: closed sempre; facultativo só com closed_on_optional_holidays', () => {

@@ -128,7 +128,7 @@ Autenticação: `Authorization: Bearer ag_…`. JSON em snake_case. Escopos: `re
   - `ca:<id>` — calendário próprio criado no calendario-api (feriado municipal, recesso da empresa, "abre no Carnaval"); precisa existir lá (senão **422** `holiday_calendar_not_found`).
 
   Com calendário, os nacionais/estaduais embutidos dão lugar aos do serviço; os feriados do cliente daqui continuam valendo e `closed_on_optional_holidays` continua fechando os pontos facultativos. `null` (padrão) = comportamento de sempre. Sem o driver, `holiday_calendar` é recusado (**422** `holiday_driver_disabled`).
-  As respostas do serviço ficam em cache por `CALENDARIO_API_CACHE_SECONDS` (padrão 300) e depois são revalidadas com `If-None-Match` (ETag). **Se o calendario-api cair** (timeout `CALENDARIO_API_TIMEOUT_MS`, padrão 2000), a agenda segue com o último calendário lido; sem nenhum, com os feriados embutidos e um aviso no log (*fail-open*: melhor abrir num feriado bancário do que parar as reservas). Depois de 15 s tenta de novo. Vale só para recursos **com expediente**: sem expediente, feriado não fecha (ver Reservas).
+  As respostas do serviço ficam em cache por `CALENDARIO_API_CACHE_SECONDS` (padrão 300) e depois são revalidadas com `If-None-Match` (ETag). **Se o calendario-api cair** (timeout `CALENDARIO_API_TIMEOUT_MS`, padrão 2000), a agenda segue com o último calendário lido; sem nenhum (ou com o cache em 0), com os feriados embutidos e um aviso no log (*fail-open*: melhor abrir num feriado bancário do que parar as reservas). Depois de 15 s tenta de novo. Vale só para recursos **com expediente**: sem expediente, feriado não fecha (ver Reservas).
 
   ```bash
   # .env da agenda (no compose, o calendario-api do ./dev.sh dele fica em host.docker.internal:8150)

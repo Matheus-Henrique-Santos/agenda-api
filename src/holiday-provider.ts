@@ -90,7 +90,8 @@ export class CalendarioApiProvider implements HolidayProvider {
       if (erro instanceof HolidayProviderError && !erro.notFound) {
         const espera = this.now() + (this.opcoes.failureSeconds ?? 15) * 1000;
         // O último calendário lido vale mais que os feriados embutidos: uma falha não abre o Carnaval do banco.
-        if (guardada) {
+        // Com cacheSeconds 0, quem instalou pediu para não usar resposta antiga.
+        if (guardada && this.opcoes.cacheSeconds !== 0) {
           guardada.validoAte = espera;
           return guardada.data;
         }
