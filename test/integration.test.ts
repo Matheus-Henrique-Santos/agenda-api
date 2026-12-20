@@ -725,6 +725,10 @@ describe('webhooks de reservas', () => {
       req.resume();
       res.writeHead(200).end();
     });
+    const filaLonga = createServer((req, res) => {
+      req.resume();
+      res.writeHead(200).end();
+    });
     const urlDe = async (servidor: typeof mudo) => {
       await new Promise<void>((ok) => servidor.listen(0, '127.0.0.1', ok));
       return `http://127.0.0.1:${(servidor.address() as AddressInfo).port}/agenda`;
@@ -745,6 +749,15 @@ describe('webhooks de reservas', () => {
     };
     const a = await cliente('Receptor mudo', await urlDe(mudo));
     const b = await cliente('Receptor saudável', await urlDe(saudavel));
+    // Com uma vaga para cada um, a fila maior e mais antiga não passa na frente das duas.
+    const c = await cliente('Fila longa', await urlDe(filaLonga));
+    for (let i = 0; i < 4; i++) await c.reservar();
+    await b.reservar();
+    expect(await deliverDue({ db, config }, 2)).toBe(2);
+    expect(recebidos).toHaveLength(1);
+    while ((await deliverDue({ db, config })) > 0);
+    recebidos.length = 0;
+
     for (let i = 0; i < 60; i++) expect((await a.reservar()).statusCode).toBe(201);
 
     const parar = startDeliveryLoop({ db, config }, 50, () => undefined);
@@ -763,7 +776,10 @@ describe('webhooks de reservas', () => {
       mudo.close();
       await parar();
       saudavel.close();
+      filaLonga.close();
     }
+    const doMudo = (await app.inject({ method: 'GET', url: `/v1/webhooks/${a.webhook}/deliveries`, headers: auth(a.key) })).json().data;
+    expect(new Set(doMudo.map((d: { status: string }) => d.status)), 'desativado durante o envio: nada fica pendente').toEqual(new Set(['failed']));
   });
 
   it('em produção recusa URL http e rede privada', async () => {

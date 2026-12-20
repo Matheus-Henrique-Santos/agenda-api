@@ -72,7 +72,7 @@ type DeliveryDeps = { db: Db; config: Pick<Config, 'APP_ENV' | 'WEBHOOKS_ALLOW_P
 /**
  * Reserva até `limite` entregas vencidas (SKIP LOCKED: vários processos não enviam a mesma), no máximo
  * MAX_IN_FLIGHT_PER_WEBHOOK por webhook, descontadas as que ele já tem em andamento. Assim um receptor que não
- * responde ocupa só as vagas dele. Se o processo cair no meio, a entrega volta a vencer em 5 minutos.
+ * responde ocupa só as vagas dele, e quem tem menos entregas em andamento vem primeiro. Se o processo cair no meio, a entrega volta a vencer em 5 minutos.
  */
 async function claimDue(db: Db, limite: number, emAndamento: Record<string, number> = {}): Promise<DeliveryRow[]> {
   const { rows } = await db.query<DeliveryRow>(
@@ -88,14 +88,20 @@ async function claimDue(db: Db, limite: number, emAndamento: Record<string, numb
                              LIMIT GREATEST($2::int - COALESCE(($3::jsonb ->> ativo.id::text)::int, 0), 0)
                                FOR UPDATE SKIP LOCKED) vencida
                       WHERE ativo.active
-                      ORDER BY vencida.next_attempt_at LIMIT $1)
+                      ORDER BY COALESCE(($3::jsonb ->> ativo.id::text)::int, 0)
+                               + row_number() OVER (PARTITION BY ativo.id ORDER BY vencida.next_attempt_at),
+                               vencida.next_attempt_at
+                      LIMIT $1)
       RETURNING d.id, d.webhook_id, d.event, d.payload, d.attempts, w.url, w.secret`,
     [limite, MAX_IN_FLIGHT_PER_WEBHOOK, JSON.stringify(emAndamento)],
   );
   return rows;
 }
 
-/** Envia uma entrega reservada e grava o resultado: entregue, nova tentativa ou desistência. */
+/**
+ * Envia uma entrega reservada e grava o resultado: entregue, nova tentativa ou desistência. Se o webhook foi
+ * desativado durante o envio, a falha é definitiva: uma pendência dele nunca mais seria buscada.
+ */
 async function deliver(deps: DeliveryDeps, entrega: DeliveryRow, agora: () => number = Date.now): Promise<void> {
   const corpo = deliveryBody(entrega.id, entrega.event, entrega.payload);
   let status: number | null = null;
@@ -126,7 +132,8 @@ async function deliver(deps: DeliveryDeps, entrega: DeliveryRow, agora: () => nu
   const esgotou = entrega.attempts >= MAX_DELIVERY_ATTEMPTS;
   await deps.db.query(
     `UPDATE webhook_deliveries
-        SET status = $2, last_status = $3, last_error = $4, next_attempt_at = now() + make_interval(secs => $5)
+        SET status = CASE WHEN (SELECT active FROM webhooks WHERE id = webhook_id) THEN $2 ELSE 'failed' END,
+            last_status = $3, last_error = $4, next_attempt_at = now() + make_interval(secs => $5)
       WHERE id = $1`,
     [entrega.id, esgotou ? 'failed' : 'pending', status, erro ?? `HTTP ${status}`, backoffSeconds(entrega.attempts)],
   );
