@@ -113,8 +113,8 @@ export function availableSlots(agenda: Schedule, from: DateTime, to: DateTime, d
   const zona = agenda.timezone;
   const slots: Slot[] = [];
   let dia = from.setZone(zona).startOf('day');
-  const ultimo = to.setZone(zona).startOf('day');
-  while (dia <= ultimo) {
+  const ultimo = to.setZone(zona).toISODate()!;
+  while (dia.toISODate()! <= ultimo) {
     // Com folga de 12 h para os dois lados: a consulta pode começar na segunda meia-noite de um dia repetido.
     const mudaFuso = dia.minus({ hours: 12 }).offset !== dia.plus({ hours: 36 }).offset;
     const doDia: Array<{ inicio: DateTime; fim: DateTime }> = [];

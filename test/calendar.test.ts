@@ -99,8 +99,9 @@ describe('disponibilidade', () => {
   // Viradas do horário de verão num domingo, com expediente de madrugada.
   const madrugada = (timezone: string) =>
     agenda({ timezone, slotMinutes: 30, weekly: new Map([[0, [t('00:00', '04:00')]]]) });
-  const livresEm = (timezone: string, dia: string, duracao: number) => {
-    const inicio = DateTime.fromISO(dia, { zone: timezone });
+  const livresEm = (timezone: string, comeco: string, duracao: number) => {
+    // Com deslocamento escrito: "00:00" sozinho é ambíguo onde a meia-noite se repete.
+    const inicio = DateTime.fromISO(comeco, { zone: timezone });
     const plano = madrugada(timezone);
     const slots = availableSlots(plano, inicio, inicio.plus({ days: 1 }), duracao);
     for (const s of slots) {
@@ -110,23 +111,23 @@ describe('disponibilidade', () => {
   };
 
   it('dia de 23 h: a hora pulada fica de fora e nenhum horário passa do fim do expediente', () => {
-    expect(livresEm('America/New_York', '2027-03-14', 120)).toEqual(['00:00-05:00', '00:30-05:00', '01:00-05:00']);
+    expect(livresEm('America/New_York', '2027-03-14T00:00-05:00', 120)).toEqual(['00:00-05:00', '00:30-05:00', '01:00-05:00']);
   });
 
   it('dia de 25 h: a hora repetida aparece nas duas passagens, em ordem', () => {
-    expect(livresEm('America/New_York', '2027-11-07', 60)).toEqual([
+    expect(livresEm('America/New_York', '2027-11-07T00:00-04:00', 60)).toEqual([
       '00:00-04:00', '00:30-04:00', '01:00-04:00', '01:30-04:00', '01:00-05:00', '01:30-05:00', '02:00-05:00', '02:30-05:00', '03:00-05:00',
     ]);
-    expect(livresEm('Europe/Lisbon', '2027-10-31', 60)).toHaveLength(9);
+    expect(livresEm('Europe/Lisbon', '2027-10-31T00:00+01:00', 60)).toHaveLength(9);
   });
 
   it('meia-noite repetida (Havana) ou inexistente (Santiago): cada horário do dia é oferecido uma vez por passagem', () => {
-    expect(livresEm('America/Havana', '2027-11-07', 60).slice(0, 4)).toEqual(['00:00-04:00', '00:30-04:00', '00:00-05:00', '00:30-05:00']);
+    expect(livresEm('America/Havana', '2027-11-07T00:00-04:00', 60).slice(0, 4)).toEqual(['00:00-04:00', '00:30-04:00', '00:00-05:00', '00:30-05:00']);
     // A consulta que começa na segunda meia-noite ainda traz os horários dela.
     const segunda = DateTime.fromISO('2027-11-07T05:00:00Z', { zone: 'America/Havana' });
     const daSegunda = availableSlots(madrugada('America/Havana'), segunda, segunda.plus({ hours: 3 }), 30);
     expect(daSegunda.slice(0, 2).map((s) => s.starts_at.slice(11))).toEqual(['00:00:00-05:00', '00:30:00-05:00']);
-    expect(livresEm('America/Santiago', '2027-09-05', 60)[0]).toBe('01:00-03:00');
+    expect(livresEm('America/Santiago', '2027-09-05T01:00-03:00', 60)[0]).toBe('01:00-03:00');
   });
 
   it('expediente até 24:00 e intervalo que começa fora da grade', () => {
