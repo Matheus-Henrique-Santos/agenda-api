@@ -38,6 +38,8 @@ export interface CalendarioApiOptions {
   timeoutMs?: number;
   /** Por quanto tempo uma resposta vale sem revalidar (depois revalida com If-None-Match). */
   cacheSeconds?: number;
+  /** Por quanto tempo uma falha vale sem tentar de novo, para o serviço fora não custar o timeout a cada pedido. */
+  failureSeconds?: number;
   fetch?: typeof fetch;
   now?: () => number;
 }
@@ -55,6 +57,7 @@ export class CalendarioApiProvider implements HolidayProvider {
   readonly name = 'calendario-api';
   private readonly base: string;
   private readonly cache = new Map<string, Entrada>();
+  private readonly falhas = new Map<string, { erro: HolidayProviderError; ate: number }>();
   private readonly fetchFn: typeof fetch;
   private readonly now: () => number;
 
@@ -77,7 +80,22 @@ export class CalendarioApiProvider implements HolidayProvider {
     const chave = params.toString();
     const guardada = this.cache.get(chave);
     if (guardada && guardada.validoAte > this.now()) return guardada.data;
+    const falha = this.falhas.get(chave);
+    if (falha && falha.ate > this.now()) throw falha.erro;
+    this.falhas.delete(chave);
+    try {
+      return await this.buscar(calendar, chave, guardada);
+    } catch (erro) {
+      // "Não existe" não fica guardado: o calendário pode ser criado lá em seguida.
+      if (erro instanceof HolidayProviderError && !erro.notFound) {
+        if (this.falhas.size >= MAX_ENTRADAS) this.falhas.delete(this.falhas.keys().next().value!);
+        this.falhas.set(chave, { erro, ate: this.now() + (this.opcoes.failureSeconds ?? 15) * 1000 });
+      }
+      throw erro;
+    }
+  }
 
+  private async buscar(calendar: string, chave: string, guardada: Entrada | undefined): Promise<RemoteHoliday[]> {
     const headers: Record<string, string> = { authorization: `Bearer ${this.opcoes.apiKey}`, accept: 'application/json' };
     if (guardada?.etag) headers['if-none-match'] = guardada.etag;
     let resposta: Response;

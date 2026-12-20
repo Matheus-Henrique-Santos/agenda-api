@@ -154,6 +154,22 @@ describe('recursos', () => {
     expect(inativos.json().data.map((x: { id: string }) => x.id)).toContain(id);
   });
 
+  it('mudanças simultâneas não se desfazem: renomear não reativa nem apaga a nova capacidade', async () => {
+    for (let i = 0; i < 15; i++) {
+      const { id } = (await criarRecurso(chaveA, { name: 'Simultâneo' })).json();
+      const url = `/v1/resources/${id}`;
+      const respostas = await Promise.all([
+        app.inject({ method: 'PATCH', url, headers: auth(chaveA), payload: { name: `Novo ${i}` } }),
+        app.inject({ method: 'PATCH', url, headers: auth(chaveA), payload: { capacity: 3 } }),
+        app.inject({ method: 'PATCH', url, headers: auth(chaveA), payload: { name: `Novo ${i}`, uf: 'SP' } }),
+        app.inject({ method: 'DELETE', url, headers: auth(chaveA) }),
+      ]);
+      expect(respostas.map((r) => r.statusCode)).toEqual([200, 200, 200, 204]);
+      const final = (await app.inject({ method: 'GET', url, headers: auth(chaveA) })).json();
+      expect(final).toMatchObject({ name: `Novo ${i}`, capacity: 3, uf: 'SP', active: false });
+    }
+  });
+
   it('recurso de outro cliente (ou id que não é UUID) → 404 em todas as rotas', async () => {
     const { id } = (await criarRecurso(chaveA, { name: 'Box privado' })).json();
     const rotas: Array<{ method: 'GET' | 'PATCH' | 'DELETE' | 'PUT' | 'POST'; url: string; payload?: Record<string, unknown> }> = [
@@ -460,6 +476,45 @@ describe('reservas', () => {
       expect((await pedido).statusCode).toBe(201);
     } finally {
       segurando.release();
+    }
+  });
+
+  it('fechar o dia, trocar o expediente ou desativar espera a reserva em andamento; a reserva seguinte já respeita', async () => {
+    const dia = '2027-06-07'; // segunda-feira
+    const bloqueios: Array<{ nome: string; pedir: (id: string) => ReturnType<typeof criarRecurso>; codigo: string }> = [
+      {
+        nome: 'exceção',
+        pedir: (id) => app.inject({ method: 'POST', url: `/v1/resources/${id}/exceptions`, headers: auth(chave), payload: { date: dia, closed: true } }),
+        codigo: 'outside_hours',
+      },
+      {
+        nome: 'expediente',
+        pedir: (id) =>
+          app.inject({ method: 'PUT', url: `/v1/resources/${id}/hours`, headers: auth(chave), payload: { hours: [{ weekday: 2, start: '08:00', end: '12:00' }] } }),
+        codigo: 'outside_hours',
+      },
+      { nome: 'desativar', pedir: (id) => app.inject({ method: 'DELETE', url: `/v1/resources/${id}`, headers: auth(chave) }), codigo: 'resource_inactive' },
+    ];
+    for (const { nome, pedir, codigo } of bloqueios) {
+      const id = await recurso(chave);
+      const emAndamento = await db.connect();
+      let respondeu = false;
+      try {
+        await emAndamento.query('BEGIN');
+        await emAndamento.query("SELECT pg_advisory_xact_lock(hashtextextended('agenda:resource:' || $1, 0))", [id]);
+        const bloqueio = pedir(id).then((r) => {
+          respondeu = true;
+          return r;
+        });
+        await new Promise((r) => setTimeout(r, 150));
+        expect(respondeu, `${nome} deveria esperar a reserva em andamento`).toBe(false);
+        await emAndamento.query('COMMIT');
+        expect((await bloqueio).statusCode, nome).toBeLessThan(300);
+      } finally {
+        emAndamento.release();
+      }
+      const depois = await reservar(chave, { resource_id: id, starts_at: em('09:00', dia), ends_at: em('10:00', dia) });
+      expect(depois.json().code, nome).toBe(codigo);
     }
   });
 
@@ -827,6 +882,32 @@ describe('manutenção e limites', () => {
     expect(await sweepIdempotencyKeys(db)).toBe(0);
   });
 
+  it('queda das conexões com o PostgreSQL não derruba o processo: a próxima consulta abre outra', async () => {
+    const quedas: string[] = [];
+    const proprio = createPool(pg.getConnectionUri(), (erro) => quedas.push(erro.message));
+    const outraApp = await buildApp({ config: loadConfig({ DATABASE_URL: pg.getConnectionUri(), APP_ENV: 'test' }), db: proprio });
+    try {
+      // Uma conexão ociosa e uma em uso: o pool só avisa sobre a primeira.
+      const emUso = await proprio.connect();
+      await proprio.query('SELECT 1');
+      const { rows } = await emUso.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      const ociosa = await proprio.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      await db.query('SELECT pg_terminate_backend(p) FROM unnest($1::int[]) AS p', [[rows[0]!.pid, ociosa.rows[0]!.pid]]);
+      await expect(emUso.query('SELECT 1')).rejects.toThrow();
+      emUso.release();
+      let saude = 0;
+      for (let i = 0; i < 100 && saude !== 200; i++) {
+        saude = (await outraApp.inject({ method: 'GET', url: '/health' })).statusCode;
+        if (saude !== 200) await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(saude).toBe(200);
+      expect(quedas.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      await outraApp.close();
+      await proprio.end();
+    }
+  });
+
   it('disponibilidade com mais de 5.000 horários livres → 422 window_too_large', async () => {
     const { id } = (await criarRecurso(chaveA, { name: 'Sem expediente', slot_minutes: 5 })).json();
     const consulta = (ate: string) =>
@@ -951,6 +1032,53 @@ describe('holiday_calendar (driver calendario-api)', () => {
       expect(patch.json().code).toBe('holiday_provider_unavailable');
     } finally {
       falhar = false;
+    }
+  });
+
+  it('calendario-api lento não segura a trava do recurso nem as conexões: 12 reservas esperam fora da transação', async () => {
+    const { id } = await recursoCal({ holiday_calendar: 'banking', capacity: 12 });
+    let liberar: () => void = () => undefined;
+    const portao = new Promise<void>((r) => (liberar = r));
+    let esperando = 0;
+    const lento: HolidayProvider = {
+      name: 'lento',
+      async holidays() {
+        esperando++;
+        await portao;
+        throw new HolidayProviderError('tempo esgotado');
+      },
+    };
+    const appLenta = await buildApp({ config: loadConfig({ DATABASE_URL: pg.getConnectionUri(), APP_ENV: 'test' }), db, holidays: lento });
+    try {
+      const reservas = Array.from({ length: 12 }, () =>
+        appLenta.inject({
+          method: 'POST',
+          url: '/v1/bookings',
+          headers: auth(k),
+          payload: { resource_id: id, starts_at: '2027-06-14T09:00:00-03:00', ends_at: '2027-06-14T10:00:00-03:00' },
+        }),
+      );
+      for (let i = 0; i < 200 && esperando < 12; i++) await new Promise((r) => setTimeout(r, 10));
+      expect(esperando, 'todas buscam ao mesmo tempo, sem fila na trava').toBe(12);
+      // Com as 12 esperando o serviço, outro cliente segue atendido e o recurso aceita mudança.
+      expect((await app.inject({ method: 'GET', url: '/v1/me', headers: auth(chaveA) })).statusCode).toBe(200);
+      expect((await pedir({ method: 'PATCH', url: `/v1/resources/${id}`, payload: { name: 'Caixa 2' } })).statusCode).toBe(200);
+      liberar();
+      expect((await Promise.all(reservas)).map((r) => r.statusCode)).toEqual(Array(12).fill(201));
+      expect(esperando, 'a falha não é buscada de novo dentro da transação').toBe(12);
+
+      const primeira = (await Promise.all(reservas))[0]!.json();
+      const mover = await appLenta.inject({
+        method: 'PATCH',
+        url: `/v1/bookings/${primeira.id}`,
+        headers: auth(k),
+        payload: { starts_at: '2027-06-14T10:00:00-03:00', ends_at: '2027-06-14T11:00:00-03:00' },
+      });
+      expect(mover.statusCode).toBe(200);
+      expect(esperando).toBe(13);
+    } finally {
+      liberar();
+      await appLenta.close();
     }
   });
 

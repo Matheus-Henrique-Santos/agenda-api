@@ -4,6 +4,7 @@ import type pg from 'pg';
 import { z } from 'zod';
 import type { Deps } from '../app.js';
 import { authenticate, requireScope } from '../auth.js';
+import { inTransaction, lockResource } from '../db.js';
 import { readIdempotencyKey, runIdempotent } from '../idempotency.js';
 import { ProblemError } from '../problem.js';
 import { HOLIDAY_CALENDAR, HolidayProviderError, type HolidayProvider } from '../holiday-provider.js';
@@ -139,10 +140,10 @@ function isUniqueViolation(erro: unknown, constraint: string): boolean {
 
 export function resourcesRoutes({ db, holidays }: Deps): FastifyPluginAsync {
   /** Recurso do cliente (404 se não existe, é de outro cliente ou o id nem é UUID). */
-  async function owned(executor: Pick<pg.PoolClient, 'query'>, clientId: string, id: string, lock = false): Promise<ResourceRow> {
+  async function owned(executor: Pick<pg.PoolClient, 'query'>, clientId: string, id: string): Promise<ResourceRow> {
     if (!UUID.test(id)) throw resourceNotFound();
     const { rows } = await executor.query<ResourceRow>(
-      `SELECT ${COLUNAS} FROM resources WHERE id = $1 AND client_id = $2${lock ? ' FOR UPDATE' : ''}`,
+      `SELECT ${COLUNAS} FROM resources WHERE id = $1 AND client_id = $2`,
       [id, clientId],
     );
     if (!rows[0]) throw resourceNotFound();
@@ -292,28 +293,20 @@ export function resourcesRoutes({ db, holidays }: Deps): FastifyPluginAsync {
       async (request) => {
         const atual = await owned(db, request.client.id, request.params.id);
         const b = request.body;
+        // Pode chamar o calendario-api: fora da transação, para não segurar a trava enquanto espera.
         if (b.holiday_calendar !== undefined && b.holiday_calendar !== atual.holiday_calendar) await assertHolidayCalendar(holidays, b.holiday_calendar);
+        // Só as colunas enviadas: regravar as outras com o valor lido desfaria uma mudança simultânea.
+        const campos = Object.entries(b).filter(([, valor]) => valor !== undefined);
+        const colunas = campos.map(([coluna], i) => `${coluna} = $${i + 3}`);
         try {
-          const { rows } = await db.query<ResourceRow>(
-            `UPDATE resources SET name = $3, external_ref = $4, capacity = $5, timezone = $6, active = $7,
-                    uf = $8, slot_minutes = $9, closed_on_optional_holidays = $10, reminder_offsets = $11,
-                    holiday_calendar = $12, updated_at = now()
-             WHERE id = $1 AND client_id = $2 RETURNING ${COLUNAS}`,
-            [
-              atual.id,
-              request.client.id,
-              b.name ?? atual.name,
-              b.external_ref === undefined ? atual.external_ref : b.external_ref,
-              b.capacity ?? atual.capacity,
-              b.timezone ?? atual.timezone,
-              b.active ?? atual.active,
-              b.uf === undefined ? atual.uf : b.uf,
-              b.slot_minutes ?? atual.slot_minutes,
-              b.closed_on_optional_holidays ?? atual.closed_on_optional_holidays,
-              b.reminder_offsets ?? atual.reminder_offsets,
-              b.holiday_calendar === undefined ? atual.holiday_calendar : b.holiday_calendar,
-            ],
-          );
+          const { rows } = await inTransaction(db, async (tx) => {
+            await lockResource(tx, atual.id);
+            return tx.query<ResourceRow>(
+              `UPDATE resources SET ${[...colunas, 'updated_at = now()'].join(', ')}
+               WHERE id = $1 AND client_id = $2 RETURNING ${COLUNAS}`,
+              [atual.id, request.client.id, ...campos.map(([, valor]) => valor)],
+            );
+          });
           return presentResource(rows[0]!);
         } catch (erro) {
           if (b.external_ref && isUniqueViolation(erro, 'resources_client_external_ref')) throw await externalRefTaken(request.client.id, b.external_ref);
@@ -325,7 +318,10 @@ export function resourcesRoutes({ db, holidays }: Deps): FastifyPluginAsync {
     /** Desativa (não apaga: reservas antigas continuam apontando para ele). */
     app.delete('/v1/resources/:id', { ...escrita, schema: { params } }, async (request, reply) => {
       const atual = await owned(db, request.client.id, request.params.id);
-      await db.query('UPDATE resources SET active = false, updated_at = now() WHERE id = $1', [atual.id]);
+      await inTransaction(db, async (tx) => {
+        await lockResource(tx, atual.id);
+        await tx.query('UPDATE resources SET active = false, updated_at = now() WHERE id = $1', [atual.id]);
+      });
       return reply.code(204).send();
     });
 
@@ -353,10 +349,10 @@ export function resourcesRoutes({ db, holidays }: Deps): FastifyPluginAsync {
         }
         for (const [dia, intervalos] of porDia) assertIntervals(intervalos, `weekday ${dia}`);
 
-        const tx = await db.connect();
-        try {
-          await tx.query('BEGIN');
-          const recurso = await owned(tx, request.client.id, request.params.id, true);
+        const { id } = await owned(db, request.client.id, request.params.id);
+        return inTransaction(db, async (tx) => {
+          await lockResource(tx, id);
+          const recurso = await owned(tx, request.client.id, id);
           await tx.query('DELETE FROM resource_hours WHERE resource_id = $1', [recurso.id]);
           for (const [dia, intervalos] of porDia) {
             for (const i of intervalos) {
@@ -369,15 +365,8 @@ export function resourcesRoutes({ db, holidays }: Deps): FastifyPluginAsync {
             }
           }
           await tx.query('UPDATE resources SET updated_at = now() WHERE id = $1', [recurso.id]);
-          const horas = await hoursOf(tx, recurso.id);
-          await tx.query('COMMIT');
-          return { resource_id: recurso.id, timezone: recurso.timezone, hours: horas };
-        } catch (erro) {
-          await tx.query('ROLLBACK').catch(() => undefined);
-          throw erro;
-        } finally {
-          tx.release();
-        }
+          return { resource_id: recurso.id, timezone: recurso.timezone, hours: await hoursOf(tx, recurso.id) };
+        });
       },
     );
 
@@ -418,12 +407,15 @@ export function resourcesRoutes({ db, holidays }: Deps): FastifyPluginAsync {
         assertIntervals(lista, date);
         const recurso = await owned(db, request.client.id, request.params.id);
         try {
-          const { rows } = await db.query<ExceptionRow>(
-            `INSERT INTO resource_exceptions (resource_id, date, closed, intervals, reason)
-             VALUES ($1, $2, $3, $4, $5)
-             RETURNING id, resource_id, to_char(date, 'YYYY-MM-DD') AS date, closed, intervals, reason, created_at`,
-            [recurso.id, date, closed, JSON.stringify(lista.sort((a, b) => a.start - b.start)), reason ?? null],
-          );
+          const { rows } = await inTransaction(db, async (tx) => {
+            await lockResource(tx, recurso.id);
+            return tx.query<ExceptionRow>(
+              `INSERT INTO resource_exceptions (resource_id, date, closed, intervals, reason)
+               VALUES ($1, $2, $3, $4, $5)
+               RETURNING id, resource_id, to_char(date, 'YYYY-MM-DD') AS date, closed, intervals, reason, created_at`,
+              [recurso.id, date, closed, JSON.stringify(lista.sort((a, b) => a.start - b.start)), reason ?? null],
+            );
+          });
           return reply.code(201).send(presentException(rows[0]!));
         } catch (erro) {
           if (isUniqueViolation(erro, 'resource_exceptions_resource_id_date_key')) {

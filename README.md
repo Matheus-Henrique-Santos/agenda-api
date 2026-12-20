@@ -128,7 +128,7 @@ Autenticação: `Authorization: Bearer ag_…`. JSON em snake_case. Escopos: `re
   - `ca:<id>` — calendário próprio criado no calendario-api (feriado municipal, recesso da empresa, "abre no Carnaval"); precisa existir lá (senão **422** `holiday_calendar_not_found`).
 
   Com calendário, os nacionais/estaduais embutidos dão lugar aos do serviço; os feriados do cliente daqui continuam valendo e `closed_on_optional_holidays` continua fechando os pontos facultativos. `null` (padrão) = comportamento de sempre. Sem o driver, `holiday_calendar` é recusado (**422** `holiday_driver_disabled`).
-  As respostas do serviço ficam em cache por `CALENDARIO_API_CACHE_SECONDS` (padrão 300) e depois são revalidadas com `If-None-Match` (ETag). **Se o calendario-api cair** (timeout `CALENDARIO_API_TIMEOUT_MS`, padrão 2000), a agenda segue com os feriados embutidos e registra um aviso no log (*fail-open*: melhor abrir num feriado bancário do que parar as reservas). Vale só para recursos **com expediente**: sem expediente, feriado não fecha (ver Reservas).
+  As respostas do serviço ficam em cache por `CALENDARIO_API_CACHE_SECONDS` (padrão 300) e depois são revalidadas com `If-None-Match` (ETag). **Se o calendario-api cair** (timeout `CALENDARIO_API_TIMEOUT_MS`, padrão 2000), a agenda segue com os feriados embutidos, tenta de novo depois de 15 s e registra um aviso no log (*fail-open*: melhor abrir num feriado bancário do que parar as reservas). Vale só para recursos **com expediente**: sem expediente, feriado não fecha (ver Reservas).
 
   ```bash
   # .env da agenda (no compose, o calendario-api do ./dev.sh dele fica em host.docker.internal:8150)
@@ -141,8 +141,9 @@ Autenticação: `Authorization: Bearer ag_…`. JSON em snake_case. Escopos: `re
 ### Reservas
 
 - A reserva ocupa `[starts_at, ends_at)`: terminar às 10:00 e outra começar às 10:00 não é conflito. Duração máxima de 24 horas; instantes ISO-8601 com fuso, devolvidos no fuso do recurso.
-- **Capacidade**: o recurso aceita até `capacity` reservas **simultâneas** (com `capacity: 1`, nenhuma sobreposição). Cada reserva/movimento trava a agenda do recurso no PostgreSQL (`pg_advisory_xact_lock`) antes de contar as ocupações, então 20 pedidos no mesmo horário dão exatamente `capacity` reservas e o resto recebe **409** `slot_unavailable`.
+- **Capacidade**: o recurso aceita até `capacity` reservas **simultâneas** (com `capacity: 1`, nenhuma sobreposição). Cada reserva/movimento trava a agenda do recurso no PostgreSQL (`pg_advisory_xact_lock`) antes de contar as ocupações (e a busca no calendario-api acontece antes da trava), então 20 pedidos no mesmo horário dão exatamente `capacity` reservas e o resto recebe **409** `slot_unavailable`.
 - **Expediente**: com expediente cadastrado, a reserva precisa caber inteira num intervalo do dia (ou da exceção da data), fora de feriado → senão **422** `outside_hours`. **Recurso sem expediente** (como o Torque e o controlador_agendas criam) aceita qualquer horário: o sistema de origem cuida do horário de funcionamento e a agenda garante a capacidade; exceções cadastradas na data continuam valendo.
+- **Bloquear**: criar exceção, trocar o expediente e desativar usam a mesma trava: esperam a reserva em andamento, então depois da resposta `GET /v1/bookings` já mostra tudo o que entrou antes do bloqueio e nada novo entra.
 - **Passado**: criar ou mover para um horário que começou há mais de 5 minutos → **422** `booking_in_past`. A capacidade e o "ativo" do recurso são relidos depois da trava do recurso, então uma mudança feita enquanto a reserva esperava já vale.
 - **Chave dev** (`ag_dev_matheus_123`): em `APP_ENV=production` nunca autentica, mesmo que exista no banco.
 - **Mover** (`PATCH`) segue as mesmas regras, pode trocar de recurso e não conflita com o próprio horário; se o destino estiver ocupado, a reserva original fica como estava. Reserva cancelada não muda (**409** `booking_cancelled`).
