@@ -79,16 +79,34 @@ export function fitsSchedule(agenda: Schedule, inicio: DateTime, fim: DateTime):
   if (agenda.weekly.size === 0 && !agenda.exceptions.has(dia.toISODate()!) && !agenda.exceptions.has(ultimoDia.toISODate()!)) {
     return true;
   }
-  if (+ultimoDia !== +dia) return false;
+  return intervalsOn(agenda, dia).some((i) => fitsInterval(i, dia, a, b));
+}
+
+/** O período local [a, b) cabe no intervalo de abertura do dia, medido no relógio do fuso (24:00 = fim do dia). */
+function fitsInterval(intervalo: Interval, dia: DateTime, a: DateTime, b: DateTime): boolean {
+  // Pela data, não pelo instante da meia-noite: em Havana a meia-noite acontece duas vezes no fim do horário de verão.
+  if (b.minus({ milliseconds: 1 }).toISODate() !== dia.toISODate()) return false;
   const fimMinutos = b.toISODate() === dia.toISODate() ? minutoDoDia(b) : 24 * 60;
-  const inicioMinutos = minutoDoDia(a);
-  return intervalsOn(agenda, dia).some((i) => i.start <= inicioMinutos && fimMinutos <= i.end);
+  return intervalo.start <= minutoDoDia(a) && fimMinutos <= intervalo.end;
+}
+
+/**
+ * Instantes em que o relógio do fuso marca `minuto` no dia: um, nenhum (hora pulada no começo do horário de
+ * verão) ou dois (hora repetida no fim). Procurar o segundo custa caro e só faz sentido no dia em que o fuso muda.
+ */
+function instantsAt(dia: DateTime, minuto: number, mudaFuso: boolean): DateTime[] {
+  const [hour, minute] = [Math.floor(minuto / 60), minuto % 60];
+  const instante = DateTime.fromObject({ year: dia.year, month: dia.month, day: dia.day, hour, minute }, { zone: dia.zone });
+  if (!instante.isValid || instante.hour !== hour || instante.minute !== minute) return [];
+  if (!mudaFuso) return [instante];
+  return instante.getPossibleOffsets().sort((x, y) => +x - +y);
 }
 
 /**
  * Horários livres de `duration` minutos entre from e to. Os inícios seguem a grade do recurso
  * (múltiplos de slotMinutes desde a meia-noite local), cabem inteiros num intervalo do expediente
  * do dia (ou da exceção da data), fora de feriados, e com menos ocupações sobrepostas que a capacidade.
+ * Todo horário devolvido passa pela mesma conta de expediente da reserva, inclusive nos dias de 23 e 25 horas.
  * Passar de `maxSlots` horários livres lança TooManySlotsError (a rota responde 422 window_too_large).
  */
 export function availableSlots(agenda: Schedule, from: DateTime, to: DateTime, duration: number, maxSlots = MAX_SLOTS): Slot[] {
@@ -97,25 +115,23 @@ export function availableSlots(agenda: Schedule, from: DateTime, to: DateTime, d
   let dia = from.setZone(zona).startOf('day');
   const ultimo = to.setZone(zona).startOf('day');
   while (dia <= ultimo) {
-    const intervalos = intervalsOn(agenda, dia);
-    for (const intervalo of intervalos) {
+    const mudaFuso = +dia.plus({ days: 1 }).startOf('day') - +dia !== 24 * 3_600_000;
+    const doDia: Array<{ inicio: DateTime; fim: DateTime }> = [];
+    for (const intervalo of intervalsOn(agenda, dia)) {
       const primeiro = Math.ceil(intervalo.start / agenda.slotMinutes) * agenda.slotMinutes;
-      for (let minuto = primeiro; minuto + duration <= intervalo.end; minuto += agenda.slotMinutes) {
-        const inicio = DateTime.fromObject(
-          { year: dia.year, month: dia.month, day: dia.day, hour: Math.floor(minuto / 60), minute: minuto % 60 },
-          { zone: zona },
-        );
-        // Horário que não existe no fuso (início de horário de verão) fica de fora.
-        if (!inicio.isValid || inicio.hour !== Math.floor(minuto / 60) || inicio.minute !== minuto % 60) continue;
-        const fim = inicio.plus({ minutes: duration });
-        if (inicio < from || fim > to) continue;
-        if (maxConcurrent(agenda.busy, inicio, fim) >= agenda.capacity) continue;
-        if (slots.length >= maxSlots) throw new TooManySlotsError();
-        slots.push({
-          starts_at: inicio.toISO({ suppressMilliseconds: true })!,
-          ends_at: fim.toISO({ suppressMilliseconds: true })!,
-        });
+      for (let minuto = primeiro; minuto < intervalo.end; minuto += agenda.slotMinutes) {
+        for (const inicio of instantsAt(dia, minuto, mudaFuso)) {
+          const fim = inicio.plus({ minutes: duration });
+          if (inicio < from || fim > to || !fitsInterval(intervalo, dia, inicio, fim)) continue;
+          if (maxConcurrent(agenda.busy, inicio, fim) >= agenda.capacity) continue;
+          doDia.push({ inicio, fim });
+        }
       }
+    }
+    if (slots.length + doDia.length > maxSlots) throw new TooManySlotsError();
+    // Na hora repetida, a segunda passagem de 01:00 vem depois da primeira de 01:30.
+    for (const { inicio, fim } of doDia.sort((x, y) => +x.inicio - +y.inicio)) {
+      slots.push({ starts_at: inicio.toISO({ suppressMilliseconds: true })!, ends_at: fim.toISO({ suppressMilliseconds: true })! });
     }
     dia = dia.plus({ days: 1 }).startOf('day');
   }

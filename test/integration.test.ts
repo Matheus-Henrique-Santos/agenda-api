@@ -20,6 +20,8 @@ let app: FastifyInstance;
 let chaveA: string;
 let chaveB: string;
 let soLeitura: string;
+/** Data que a disponibilidade enxerga como agora; null = relógio do sistema. */
+let relogio: Date | null = null;
 let contrato: Awaited<ReturnType<typeof vigiarContrato>>;
 
 const auth = (chave: string, extra: Record<string, string> = {}) => ({ authorization: `Bearer ${chave}`, ...extra });
@@ -37,7 +39,7 @@ beforeAll(async () => {
   pg = await new PostgreSqlContainer('postgres:17-alpine').start();
   db = createPool(pg.getConnectionUri());
   await migrate(db);
-  app = await buildApp({ config: loadConfig({ DATABASE_URL: pg.getConnectionUri(), APP_ENV: 'test' }), db });
+  app = await buildApp({ config: loadConfig({ DATABASE_URL: pg.getConnectionUri(), APP_ENV: 'test' }), db, now: () => relogio ?? new Date() });
   await app.ready();
   contrato = await vigiarContrato(app);
   chaveA = (await createClient(db, 'Torque', ['resources:read', 'resources:write'])).key;
@@ -265,6 +267,13 @@ describe('feriados e disponibilidade', () => {
       url: `/v1/availability?resource=${id}&from=${encodeURIComponent(de)}&to=${encodeURIComponent(ate)}&duration=${duracao}`,
       headers: auth(chave),
     });
+  // As datas consultadas abaixo são de 2026: o relógio fica parado antes delas.
+  beforeAll(() => {
+    relogio = new Date('2026-01-01T00:00:00Z');
+  });
+  afterAll(() => {
+    relogio = null;
+  });
   const dias = (slots: Array<{ starts_at: string }>) => [...new Set(slots.map((s) => s.starts_at.slice(0, 10)))];
 
   async function recursoComExpediente(chave: string, corpo: Record<string, unknown>) {
@@ -310,6 +319,26 @@ describe('feriados e disponibilidade', () => {
     expect(dias(slots)).toEqual(['2026-11-16', '2026-11-17', '2026-11-19']);
     expect(slots[0]).toEqual({ starts_at: '2026-11-16T09:00:00-03:00', ends_at: '2026-11-16T10:00:00-03:00' });
     expect(slots.filter((s: { starts_at: string }) => s.starts_at.startsWith('2026-11-19')).map((s: { starts_at: string }) => s.starts_at.slice(11, 16))).toEqual(['14:00']);
+  });
+
+  it('horário que já passou não é oferecido; o primeiro da lista é reservável', async () => {
+    const id = await recursoComExpediente(chaveA, { name: 'Box de hoje', slot_minutes: 30 });
+    const segunda = [semana.from, '2026-11-17T00:00:00-03:00'] as const;
+    relogio = new Date('2026-11-16T09:40:00-03:00');
+    try {
+      const hoje = (await disponivel(chaveA, id, ...segunda)).json().data;
+      expect(hoje.map((s: { starts_at: string }) => s.starts_at.slice(11, 16))).toEqual(['10:00', '10:30', '11:00']);
+      relogio = new Date('2026-11-17T09:00:00-03:00');
+      expect((await disponivel(chaveA, id, ...segunda)).json().data).toEqual([]);
+    } finally {
+      relogio = new Date('2026-01-01T00:00:00Z');
+    }
+  });
+
+  it('62 dias no fuso do recurso passam, mesmo com uma hora a mais do fim do horário de verão; 63 não', async () => {
+    const id = await recursoComExpediente(chaveA, { name: 'Sala Nova York', timezone: 'America/New_York' });
+    expect((await disponivel(chaveA, id, '2026-10-01T00:00:00-04:00', '2026-12-02T00:00:00-05:00')).statusCode).toBe(200);
+    expect((await disponivel(chaveA, id, '2026-10-01T00:00:00-04:00', '2026-12-02T00:30:00-05:00')).json().code).toBe('invalid_range');
   });
 
   it('UF do recurso fecha o feriado estadual; facultativo só fecha se o recurso pedir', async () => {

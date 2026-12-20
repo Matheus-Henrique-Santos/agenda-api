@@ -96,6 +96,35 @@ describe('disponibilidade', () => {
     expect(inicios(cheio)[0]).toBe('09:00');
   });
 
+  // Viradas do horário de verão num domingo, com expediente de madrugada.
+  const madrugada = (timezone: string) =>
+    agenda({ timezone, slotMinutes: 30, weekly: new Map([[0, [t('00:00', '04:00')]]]) });
+  const livresEm = (timezone: string, dia: string, duracao: number) => {
+    const inicio = DateTime.fromISO(dia, { zone: timezone });
+    const plano = madrugada(timezone);
+    const slots = availableSlots(plano, inicio, inicio.plus({ days: 1 }), duracao);
+    for (const s of slots) {
+      expect(fitsSchedule(plano, DateTime.fromISO(s.starts_at), DateTime.fromISO(s.ends_at)), `${s.starts_at} deveria ser reservável`).toBe(true);
+    }
+    return slots.map((s) => s.starts_at.slice(11, 16) + s.starts_at.slice(-6));
+  };
+
+  it('dia de 23 h: a hora pulada fica de fora e nenhum horário passa do fim do expediente', () => {
+    expect(livresEm('America/New_York', '2027-03-14', 120)).toEqual(['00:00-05:00', '00:30-05:00', '01:00-05:00']);
+  });
+
+  it('dia de 25 h: a hora repetida aparece nas duas passagens, em ordem', () => {
+    expect(livresEm('America/New_York', '2027-11-07', 60)).toEqual([
+      '00:00-04:00', '00:30-04:00', '01:00-04:00', '01:30-04:00', '01:00-05:00', '01:30-05:00', '02:00-05:00', '02:30-05:00', '03:00-05:00',
+    ]);
+    expect(livresEm('Europe/Lisbon', '2027-10-31', 60)).toHaveLength(9);
+  });
+
+  it('meia-noite repetida (Havana) ou inexistente (Santiago): cada horário do dia é oferecido uma vez por passagem', () => {
+    expect(livresEm('America/Havana', '2027-11-07', 60).slice(0, 4)).toEqual(['00:00-04:00', '00:30-04:00', '00:00-05:00', '00:30-05:00']);
+    expect(livresEm('America/Santiago', '2027-09-05', 60)[0]).toBe('01:00-03:00');
+  });
+
   it('expediente até 24:00 e intervalo que começa fora da grade', () => {
     const noite = agenda({ weekly: new Map([[1, [t('22:10', '24:00')]]]) });
     expect(inicios(availableSlots(noite, sp('2026-12-07T00:00'), sp('2026-12-09T00:00'), 60))).toEqual(['22:15', '22:30', '22:45', '23:00']);
