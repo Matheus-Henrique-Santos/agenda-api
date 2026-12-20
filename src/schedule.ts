@@ -2,7 +2,7 @@ import { DateTime } from 'luxon';
 import type { FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import type { Schedule } from './availability.js';
-import { closedDatesFrom, type HolidayProvider } from './holiday-provider.js';
+import { closedDatesFrom, type HolidayProvider, type RemoteHoliday } from './holiday-provider.js';
 import { isUf } from './holidays.js';
 import { holidaysOf } from './routes/holidays.js';
 import type { Interval } from './time.js';
@@ -85,6 +85,41 @@ export async function loadSchedule(
     exceptions: new Map(excecoes.rows.map((e) => [e.date, e.intervals])),
     closedDates: fechados,
     busy: reservas.rows.map((r) => ({ start: DateTime.fromJSDate(r.starts_at), end: DateTime.fromJSDate(r.ends_at) })),
+  };
+}
+
+/**
+ * Fotografia dos feriados do recurso no período, buscada fora da transação. A falha também fica guardada:
+ * dentro da transação ela vira os feriados embutidos na hora, sem nova espera. Só volta ao serviço se o
+ * calendário ou a UF do recurso mudar entre a busca e a trava.
+ */
+export async function holidaySnapshot(
+  provider: HolidayProvider,
+  recurso: Pick<ScheduledResource, 'timezone' | 'uf' | 'holiday_calendar'>,
+  from: DateTime,
+  to: DateTime,
+): Promise<HolidayProvider> {
+  const calendario = recurso.holiday_calendar;
+  if (!calendario) return provider;
+  const uf = recurso.uf && isUf(recurso.uf) ? recurso.uf : null;
+  const chave = (c: string, u: string | null, ano: number) => `${c}|${u ?? ''}|${ano}`;
+  const guardados = new Map<string, () => RemoteHoliday[]>();
+  for (let ano = from.setZone(recurso.timezone).year; ano <= to.setZone(recurso.timezone).year; ano++) {
+    try {
+      const lista = await provider.holidays(calendario, uf, ano);
+      guardados.set(chave(calendario, uf, ano), () => lista);
+    } catch (erro) {
+      guardados.set(chave(calendario, uf, ano), () => {
+        throw erro;
+      });
+    }
+  }
+  return {
+    name: provider.name,
+    holidays: async (c, u, ano) => {
+      const guardado = guardados.get(chave(c, u, ano));
+      return guardado ? guardado() : provider.holidays(c, u, ano);
+    },
   };
 }
 
