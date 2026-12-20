@@ -11,6 +11,7 @@ import type { HolidayProvider } from '../holiday-provider.js';
 import { readIdempotencyKey, runIdempotent } from '../idempotency.js';
 import { ProblemError } from '../problem.js';
 import { avisoDeFeriados, holidaySnapshot, loadSchedule, type ScheduledResource, type ScheduleOptions } from '../schedule.js';
+import { isSupportedInstant } from '../time.js';
 import { enqueueEvent } from '../webhooks.js';
 
 type Executor = Pick<pg.PoolClient, 'query'>;
@@ -70,6 +71,9 @@ const bookingNotFound = () => new ProblemError(404, 'booking_not_found', 'Reserv
 export function parsePeriod(inicioIso: string, fimIso: string): { inicio: DateTime; fim: DateTime } {
   const inicio = DateTime.fromISO(inicioIso, { setZone: true });
   const fim = DateTime.fromISO(fimIso, { setZone: true });
+  if (!isSupportedInstant(inicio.toJSDate()) || !isSupportedInstant(fim.toJSDate())) {
+    throw new ProblemError(422, 'invalid_range', 'Use um período entre os anos 1900 e 2200.');
+  }
   if (fim <= inicio) throw new ProblemError(422, 'invalid_range', '"ends_at" precisa ser depois de "starts_at".');
   if (fim.diff(inicio, 'hours').hours > MAX_BOOKING_HOURS) {
     throw new ProblemError(422, 'invalid_range', `Uma reserva dura no máximo ${MAX_BOOKING_HOURS} horas.`);
@@ -81,7 +85,7 @@ function cursorDe(texto: string | undefined): { startsAt: Date; id: string } | u
   if (texto === undefined) return undefined;
   const [iso, id] = Buffer.from(texto, 'base64url').toString('utf8').split('|');
   const quando = iso ? new Date(iso) : new Date(Number.NaN);
-  if (!id || !UUID.test(id) || Number.isNaN(quando.getTime())) {
+  if (!id || !UUID.test(id) || !isSupportedInstant(quando)) {
     throw new ProblemError(400, 'invalid_cursor', 'cursor inválido: use o next_cursor da página anterior.');
   }
   return { startsAt: quando, id };

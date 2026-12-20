@@ -215,7 +215,7 @@ jobs:
           segredo=$(jq -r .secret wh.json)
           sala=$(curl -fsS localhost:8110/v1/resources -H "$H" -H "$J" -d '{"name":"Sala e2e","external_ref":"e2e:sala:1"}' | jq -r .id)
           curl -fsS -X PUT "localhost:8110/v1/resources/$sala/hours" -H "$H" -H "$J" -d '{"hours":[{"weekday":2,"start":"08:00","end":"10:00"}]}' > /dev/null
-          inicio=$(curl -fsS "localhost:8110/v1/availability?resource=$sala&duration=30&from=2038-06-01T00:00:00-03:00&to=2027-06-02T00:00:00-03:00" -H "$H" | jq -r '.data[0].starts_at')
+          inicio=$(curl -fsS "localhost:8110/v1/availability?resource=$sala&duration=30&from=2038-06-01T00:00:00-03:00&to=2038-06-02T00:00:00-03:00" -H "$H" | jq -r '.data[0].starts_at')
           test "$inicio" = 2038-06-01T08:00:00-03:00
           reserva=$(curl -fsS localhost:8110/v1/bookings -H "$H" -H "$J" -H 'Idempotency-Key: e2e-1' \
             -d "{\"resource_id\":\"$sala\",\"starts_at\":\"$inicio\",\"ends_at\":\"2038-06-01T08:30:00-03:00\",\"external_ref\":\"e2e-1\"}" | jq -r .id)

@@ -53,6 +53,8 @@ export async function buildApp(entrada: Deps, opcoes: { logger?: boolean } = {})
     bodyLimit: 64 * 1024,
   }).withTypeProvider<ZodTypeProvider>();
 
+  // O Fastify aceita text/plain por padrão; aqui só JSON, como o 415 documentado diz.
+  app.removeContentTypeParser('text/plain');
   app.setValidatorCompiler(validatorCompiler);
   app.setSerializerCompiler(serializerCompiler);
 
@@ -135,7 +137,7 @@ const ERROS: Record<string, string> = {
 
 /** Só onde o calendário do recurso é conferido no calendario-api. */
 const ROTAS_COM_503 = ['POST /v1/resources', 'PATCH /v1/resources/:id'];
-const COM_CORPO = ['POST', 'PUT', 'PATCH'];
+const COM_CORPO = ['POST', 'PUT', 'PATCH', 'DELETE'];
 
 const PROBLEMA = {
   type: 'object',

@@ -7,6 +7,7 @@ import { authenticate, requireScope } from '../auth.js';
 import { availableSlots, MAX_SLOTS, TooManySlotsError } from '../availability.js';
 import { ProblemError } from '../problem.js';
 import { avisoDeFeriados, loadSchedule } from '../schedule.js';
+import { isSupportedInstant } from '../time.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const MAX_RANGE_DAYS = 62;
@@ -46,6 +47,9 @@ export function availabilityRoutes({ db, holidays, now = () => new Date() }: Dep
         const { resource, duration } = request.query;
         const from = DateTime.fromISO(request.query.from, { setZone: true });
         const to = DateTime.fromISO(request.query.to, { setZone: true });
+        if (!isSupportedInstant(from.toJSDate()) || !isSupportedInstant(to.toJSDate())) {
+          throw new ProblemError(422, 'invalid_range', 'Use um período entre os anos 1900 e 2200.');
+        }
         if (to <= from) throw new ProblemError(422, 'invalid_range', '"to" precisa ser depois de "from".');
         const { rows } = UUID.test(resource)
           ? await db.query<ResourceRow>(

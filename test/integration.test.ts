@@ -1028,6 +1028,20 @@ describe('manutenção e limites', () => {
       expect(r.json().code).toBe('invalid_request');
     }
     expect((await app.inject({ method: 'GET', url: '/v1/resources?external_ref=a%00b', headers: auth(chaveA) })).statusCode).toBe(400);
+    const texto = await app.inject({ method: 'POST', url: '/v1/resources', headers: auth(chaveA, { 'content-type': 'text/plain' }), payload: 'Box' });
+    expect(texto.statusCode).toBe(415);
+    const fim = { starts_at: '9999-12-31T23:00:00-12:00', ends_at: '9999-12-31T23:30:00-12:00' };
+    const { id } = (await criarRecurso(chaveA, { name: 'Box ano 10000' })).json();
+    const anoDezMil = await app.inject({ method: 'POST', url: '/v1/bookings', headers: auth(DEV_KEY), payload: { resource_id: id, ...fim } });
+    expect([404, 422]).toContain(anoDezMil.statusCode);
+    const { key } = await createClient(db, 'Ano 10000', ['resources:read', 'resources:write', 'bookings:read', 'bookings:write']);
+    const deles = (await criarRecurso(key, { name: 'Box' })).json().id;
+    const reserva = await app.inject({ method: 'POST', url: '/v1/bookings', headers: auth(key), payload: { resource_id: deles, ...fim } });
+    expect(reserva.json().code).toBe('invalid_range');
+    const disponivel = await app.inject({ method: 'GET', url: `/v1/availability?resource=${deles}&duration=30&from=${encodeURIComponent(fim.starts_at)}&to=${encodeURIComponent(fim.ends_at)}`, headers: auth(key) });
+    expect(disponivel.json().code).toBe('invalid_range');
+    const cursor = Buffer.from('-271821-04-20T00:00:00.000Z|0b9c6a5e-3f1d-4c2a-9e8b-7a6d5c4b3a21').toString('base64url');
+    expect((await app.inject({ method: 'GET', url: `/v1/bookings?cursor=${cursor}`, headers: auth(key) })).json().code).toBe('invalid_cursor');
   });
 
   it('varredura apaga Idempotency-Key com mais de 24 h em lotes e mantém as recentes (que seguem repetindo)', async () => {

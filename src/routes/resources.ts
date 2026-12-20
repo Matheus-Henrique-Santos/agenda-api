@@ -407,6 +407,9 @@ export function resourcesRoutes({ db, holidays }: Deps): FastifyPluginAsync {
         const lista = intervals.map(toInterval);
         assertIntervals(lista, date);
         const recurso = await owned(db, request.client.id, request.params.id);
+        // Antes de gravar: se a consulta falhar, a exceção não fica criada com uma resposta de erro.
+        const semEfeito =
+          !closed && (await closedByHoliday(db, request.client.id, recurso, date, { holidays, onHolidayFallback: avisoDeFeriados(request) }));
         try {
           const { rows } = await inTransaction(db, async (tx) => {
             await lockResource(tx, recurso.id);
@@ -417,8 +420,6 @@ export function resourcesRoutes({ db, holidays }: Deps): FastifyPluginAsync {
               [recurso.id, date, closed, JSON.stringify(lista.sort((a, b) => a.start - b.start)), reason ?? null],
             );
           });
-          const semEfeito =
-            !closed && (await closedByHoliday(db, request.client.id, recurso, date, { holidays, onHolidayFallback: avisoDeFeriados(request) }));
           return reply.code(201).send({
             ...presentException(rows[0]!),
             ...(semEfeito && { warning: `${date} é feriado para este recurso: o dia continua fechado e o horário especial não o abre.` }),
