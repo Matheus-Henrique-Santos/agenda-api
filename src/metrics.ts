@@ -73,12 +73,16 @@ export function createMetrics(opcoes: { db?: Db; defaults?: boolean; queueTimeou
     type Fila = { em: number; due: number; scheduled: number; oldest: number };
     let lido: Fila | null = null;
     let consulta: Promise<Fila> | null = null;
+    let consultaDesde = 0;
     const prazo = opcoes.queueTimeoutMs ?? TIMEOUT_FILA_MS;
     // Os três medidores da fila saem de uma consulta só (o scrape chama os collect() ao mesmo tempo). Uma consulta
     // presa não é repetida a cada scrape: os seguintes esperam a mesma, até o prazo, sem empilhar conexões.
     const ler = async (): Promise<Fila> => {
       if (lido && Date.now() - lido.em < CACHE_FILA_MS) return lido;
-      consulta ??= (async () => {
+      // Conexão pendurada em TCP morto pode nunca responder: depois de 30 s a consulta presa é abandonada.
+      if (consulta && Date.now() - consultaDesde > 30_000) consulta = null;
+      if (!consulta) consultaDesde = Date.now();
+      const atual = (consulta ??= (async () => {
         // Só pendentes: o índice parcial (webhook_id, next_attempt_at) WHERE pending cobre a contagem, sem varrer o histórico.
         const { rows } = await db.query<{ due: string; scheduled: string; oldest: number | null }>(
           `SELECT count(*) FILTER (WHERE next_attempt_at <= now()) AS due,
@@ -89,7 +93,9 @@ export function createMetrics(opcoes: { db?: Db; defaults?: boolean; queueTimeou
         const linha = rows[0]!;
         lido = { em: Date.now(), due: Number(linha.due), scheduled: Number(linha.scheduled), oldest: linha.oldest ?? 0 };
         return lido;
-      })().finally(() => (consulta = null));
+      })().finally(() => {
+        if (consulta === atual) consulta = null;
+      }));
       let timer: NodeJS.Timeout | undefined;
       const estouro = new Promise<never>((_, rejeitar) => {
         timer = setTimeout(() => rejeitar(new Error(`contagem da fila passou de ${prazo} ms`)), prazo);
