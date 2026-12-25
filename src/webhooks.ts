@@ -2,7 +2,9 @@ import { createHmac, randomBytes } from 'node:crypto';
 import type pg from 'pg';
 import type { Config } from './config.js';
 import type { Db } from './db.js';
+import type { Metrics } from './metrics.js';
 import { describeNetworkError, postJson } from './netguard.js';
+import { childSpan, formatTraceparent, logBindings, parseTraceparent, type Logger } from './tracing.js';
 
 export const WEBHOOK_EVENTS = ['booking.created', 'booking.moved', 'booking.cancelled', 'booking.reminder'] as const;
 export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number];
@@ -36,19 +38,21 @@ export function backoffSeconds(tentativas: number): number {
 
 /**
  * Agenda o evento para cada webhook ativo do cliente que o assina. Chamado dentro da transação que muda a
- * reserva: se ela volta, o evento some junto.
+ * reserva: se ela volta, o evento some junto. `traceparent` é o trecho que gerou o evento (a requisição ou
+ * o lembrete): cada tentativa de entrega abre um trecho filho dele.
  */
 export async function enqueueEvent(
   tx: Pick<pg.PoolClient, 'query'>,
   clientId: string,
   event: WebhookEvent,
   data: Record<string, unknown>,
+  traceparent: string | null = null,
 ): Promise<void> {
   await tx.query(
-    `INSERT INTO webhook_deliveries (webhook_id, event, payload)
-     SELECT w.id, $2, jsonb_build_object('created_at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'), 'data', $3::jsonb)
+    `INSERT INTO webhook_deliveries (webhook_id, event, payload, traceparent)
+     SELECT w.id, $2, jsonb_build_object('created_at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'), 'data', $3::jsonb), $4
        FROM webhooks w WHERE w.client_id = $1 AND w.active AND $2 = ANY (w.events)`,
-    [clientId, event, JSON.stringify(data)],
+    [clientId, event, JSON.stringify(data), traceparent],
   );
 }
 
@@ -65,9 +69,16 @@ interface DeliveryRow {
   attempts: number;
   url: string;
   secret: string;
+  traceparent: string | null;
 }
 
-type DeliveryDeps = { db: Db; config: Pick<Config, 'APP_ENV' | 'WEBHOOKS_ALLOW_PRIVATE'> };
+type DeliveryDeps = {
+  db: Db;
+  config: Pick<Config, 'APP_ENV' | 'WEBHOOKS_ALLOW_PRIVATE'>;
+  metrics?: Metrics;
+  /** Uma linha por tentativa, com trace_id/span_id do trecho da entrega (sem URL nem segredo). */
+  log?: Logger;
+};
 
 /**
  * Reserva até `limite` entregas vencidas (SKIP LOCKED: vários processos não enviam a mesma), no máximo
@@ -92,7 +103,7 @@ async function claimDue(db: Db, limite: number, emAndamento: Record<string, numb
                                + row_number() OVER (PARTITION BY ativo.id ORDER BY vencida.next_attempt_at),
                                vencida.next_attempt_at
                       LIMIT $1)
-      RETURNING d.id, d.webhook_id, d.event, d.payload, d.attempts, w.url, w.secret`,
+      RETURNING d.id, d.webhook_id, d.event, d.payload, d.attempts, w.url, w.secret, d.traceparent`,
     [limite, MAX_IN_FLIGHT_PER_WEBHOOK, JSON.stringify(emAndamento)],
   );
   return rows;
@@ -104,6 +115,9 @@ async function claimDue(db: Db, limite: number, emAndamento: Record<string, numb
  */
 async function deliver(deps: DeliveryDeps, entrega: DeliveryRow, agora: () => number = Date.now): Promise<void> {
   const corpo = deliveryBody(entrega.id, entrega.event, entrega.payload);
+  // Entrega gravada antes do rastreio (ou com valor estranho) abre rastreio novo.
+  const trecho = childSpan(parseTraceparent(entrega.traceparent));
+  const inicio = performance.now();
   let status: number | null = null;
   let erro: string | null = null;
   try {
@@ -115,6 +129,7 @@ async function deliver(deps: DeliveryDeps, entrega: DeliveryRow, agora: () => nu
         'x-agenda-event': entrega.event,
         'x-agenda-delivery': entrega.id,
         'x-agenda-signature': sign(entrega.secret, corpo, Math.floor(agora() / 1000)),
+        traceparent: formatTraceparent(trecho),
       },
       corpo,
       { timeoutMs: TIMEOUT_MS, allowPrivate: webhooksAllowPrivate(deps.config) },
@@ -122,14 +137,29 @@ async function deliver(deps: DeliveryDeps, entrega: DeliveryRow, agora: () => nu
   } catch (e) {
     erro = describeNetworkError(e);
   }
-  if (status !== null && status >= 200 && status < 300) {
+  const segundos = (performance.now() - inicio) / 1000;
+  const entregue = status !== null && status >= 200 && status < 300;
+  const esgotou = entrega.attempts >= MAX_DELIVERY_ATTEMPTS;
+  const resultado = entregue ? 'delivered' : esgotou ? 'failed' : 'retry';
+  deps.metrics?.deliveries.inc({ event: entrega.event, result: resultado });
+  deps.metrics?.deliveryDuration.observe({ result: resultado }, segundos);
+  const linha = {
+    ...logBindings(trecho),
+    delivery_id: entrega.id,
+    event: entrega.event,
+    attempt: entrega.attempts,
+    status,
+    duration_ms: Math.round(segundos * 1000),
+  };
+  if (entregue) {
+    deps.log?.info(linha, 'webhook entregue');
     await deps.db.query(
       "UPDATE webhook_deliveries SET status = 'delivered', delivered_at = now(), last_status = $2, last_error = NULL WHERE id = $1",
       [entrega.id, status],
     );
     return;
   }
-  const esgotou = entrega.attempts >= MAX_DELIVERY_ATTEMPTS;
+  deps.log?.warn({ ...linha, error: erro ?? `HTTP ${status}`, will_retry: !esgotou }, 'falha ao entregar webhook');
   await deps.db.query(
     `UPDATE webhook_deliveries
         SET status = CASE WHEN (SELECT active FROM webhooks WHERE id = webhook_id) THEN $2 ELSE 'failed' END,
@@ -163,9 +193,13 @@ export function startDeliveryLoop(deps: DeliveryDeps, intervaloMs: number, log: 
     for (const entrega of entregas) {
       const envio: Promise<void> = deliver(deps, entrega)
         .catch((erro) => log('falha ao gravar a entrega de um webhook', erro))
-        .finally(() => emAndamento.delete(envio));
+        .finally(() => {
+          emAndamento.delete(envio);
+          deps.metrics?.deliveriesInFlight.set(emAndamento.size);
+        });
       emAndamento.set(envio, entrega.webhook_id);
     }
+    deps.metrics?.deliveriesInFlight.set(emAndamento.size);
     return entregas.length;
   };
 

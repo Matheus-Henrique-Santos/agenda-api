@@ -158,6 +158,7 @@ POST /agenda HTTP/1.1
 X-Agenda-Event: booking.created
 X-Agenda-Delivery: 5f0c…
 X-Agenda-Signature: t=1795528800,v1=3a9f…
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-b7ad6b7169203331-01
 
 {"id":"5f0c…","type":"booking.created","created_at":"2027-05-24T12:00:00.123456Z",
  "data":{"id":"…","resource_id":"…","starts_at":"2027-05-24T09:00:00-03:00","ends_at":"…","status":"confirmed","external_ref":"torque:workshop:1:bay:1","metadata":{}}}
@@ -200,6 +201,27 @@ Todo erro é `application/problem+json`:
 | 422 | `holiday_driver_disabled`, `holiday_calendar_not_found` | `holiday_calendar` sem `HOLIDAY_DRIVER=calendario-api`, ou calendário próprio que não existe no serviço |
 | 503 | `holiday_provider_unavailable` | Não deu para conferir o `ca:<id>` no calendario-api ao criar/alterar o recurso |
 
+## Observabilidade
+
+- **Rastreio W3C**: toda requisição aceita o cabeçalho [`traceparent`](https://www.w3.org/TR/trace-context/) (inválido ou ausente → rastreio novo) e abre um trecho próprio. Todas as linhas de log da requisição (JSON do pino) trazem `trace_id` e `span_id`; o rastreio da última mudança fica em `bookings.traceparent` e o de cada evento em `webhook_deliveries.traceparent`. Cada tentativa de entrega de webhook é um trecho filho, vai no cabeçalho `traceparent` e gera a linha `webhook entregue` / `falha ao entregar webhook` com o mesmo `trace_id` (sem URL nem segredo). Lembretes abrem rastreio próprio (linha `lembrete emitido`). Um 500 devolve `trace_id` no corpo para achar o erro no log. O `tracestate` ainda não é repassado.
+- **Métricas Prometheus**: `GET /metrics` num listener separado, ligado por `METRICS_ADDR` (`:9464`, `127.0.0.1:9464`; vazio = desligado). No compose ele fica em `:9464` só na rede interna, sem porta publicada; a API pública responde 404 em `/metrics`. Séries:
+
+| Métrica | Rótulos | O que mede |
+|---|---|---|
+| `agenda_bookings_total` | `operation` (create, update, cancel), `result` (ok, replayed, already_cancelled ou o `code` do erro, ex.: `slot_unavailable`) | Pedidos de reserva por resultado |
+| `agenda_http_request_duration_seconds` | `method`, `route` (modelo, ex.: `/v1/bookings/:id`; sem rota = `other`), `status_code` | Latência por rota |
+| `agenda_webhook_queue` | `state` (due, scheduled) | Entregas pendentes no banco (cache de 5 s, prazo de 1,5 s; `scheduled` inclui as em andamento). Toda réplica vê o mesmo valor: use `max`, não `sum` |
+| `agenda_webhook_queue_oldest_due_seconds`, `agenda_webhook_queue_up` | — | Espera da vencida mais antiga; 0 se a leitura da fila falhou |
+| `agenda_webhook_delivery_attempts_total`, `agenda_webhook_delivery_duration_seconds` | `event`, `result` (delivered, retry, failed) | Tentativas de entrega |
+| `agenda_webhook_deliveries_in_flight`, `agenda_reminders_emitted_total` | — | Entregas em andamento no processo; lembretes emitidos |
+| `agenda_process_*`, `agenda_nodejs_*` | — | CPU, memória, event loop e GC do processo |
+
+Nenhum rótulo leva id de cliente, chave, recurso, reserva, `external_ref` ou dado pessoal.
+
+```bash
+docker compose exec api node -e "fetch('http://127.0.0.1:9464/metrics').then((r) => r.text()).then(console.log)"
+```
+
 ## Imagem Docker
 
 A cada push na `main` com o CI verde, a imagem é publicada no GitHub Container Registry (quando a variável de repositório `GHCR_PUBLISH` está como `true`):
@@ -232,6 +254,7 @@ O CI roda tipos, testes, auditoria, ShellCheck/PSScriptAnalyzer/Pester dos scrip
 - [x] E2a — SDK TypeScript sem dependências ([sdk/typescript](sdk/typescript/README.md)) com `verifyWebhook`
 - [x] E2b — pacote Laravel 12/13 ([sdk/laravel](sdk/laravel/README.md)): cliente com retentativa segura e middleware `agenda.webhook`
 - [x] F — `holiday_calendar` por recurso via calendario-api (national, banking ANBIMA, calendário próprio), cache por ETag e fail-open
+- [x] G — rastreio W3C (`traceparent` no log, na reserva e no webhook) e métricas Prometheus em listener separado
 
 ## Licença
 

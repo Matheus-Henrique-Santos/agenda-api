@@ -203,7 +203,7 @@ jobs:
           class H(http.server.BaseHTTPRequestHandler):
               def do_POST(self):
                   corpo = self.rfile.read(int(self.headers["Content-Length"]))
-                  print(json.dumps({"sig": self.headers.get("X-Agenda-Signature"), "body": base64.b64encode(corpo).decode()}), flush=True)
+                  print(json.dumps({"sig": self.headers.get("X-Agenda-Signature"), "tp": self.headers.get("traceparent"), "body": base64.b64encode(corpo).decode()}), flush=True)
                   self.send_response(204); self.end_headers()
           http.server.HTTPServer(("0.0.0.0", 8080), H).serve_forever()'
           # Só cria a reserva com o receptor escutando: senão a 1ª entrega falha e o teste de attempts == 1 oscila.
@@ -217,7 +217,8 @@ jobs:
           curl -fsS -X PUT "localhost:8110/v1/resources/$sala/hours" -H "$H" -H "$J" -d '{"hours":[{"weekday":2,"start":"08:00","end":"10:00"}]}' > /dev/null
           inicio=$(curl -fsS "localhost:8110/v1/availability?resource=$sala&duration=30&from=2038-06-01T00:00:00-03:00&to=2038-06-02T00:00:00-03:00" -H "$H" | jq -r '.data[0].starts_at')
           test "$inicio" = 2038-06-01T08:00:00-03:00
-          reserva=$(curl -fsS localhost:8110/v1/bookings -H "$H" -H "$J" -H 'Idempotency-Key: e2e-1' \
+          rastreio=4bf92f3577b34da6a3ce929d0e0e4736
+          reserva=$(curl -fsS localhost:8110/v1/bookings -H "$H" -H "$J" -H 'Idempotency-Key: e2e-1' -H "traceparent: 00-$rastreio-00f067aa0ba902b7-01" \
             -d "{\"resource_id\":\"$sala\",\"starts_at\":\"$inicio\",\"ends_at\":\"2038-06-01T08:30:00-03:00\",\"external_ref\":\"e2e-1\"}" | jq -r .id)
           for _ in $(seq 1 40); do
             docker logs receptor 2>/dev/null | grep -q '"sig"' && break
@@ -236,6 +237,23 @@ jobs:
             sleep 0.5
           done
           curl -fsS "localhost:8110/v1/webhooks/$wh/deliveries" -H "$H" | jq -e '.data[0].status == "delivered" and .data[0].attempts == 1'
+          # (depois de 'delivered': o log e o contador da entrega saem antes do UPDATE no banco)
+          # Rastreio W3C: o webhook continua o trace de quem reservou, e o log da API tem o mesmo trace_id.
+          echo "$linha" | jq -e --arg t "$rastreio" '.tp | test("^00-" + $t + "-[0-9a-f]{16}-01$")'
+          docker compose logs api > api.log
+          grep -F "\"trace_id\":\"$rastreio\"" api.log > rastreio.log
+          grep -q 'webhook entregue' rastreio.log
+          grep -q 'request completed' rastreio.log
+          # /metrics só no listener interno (porta não publicada) e sem id de cliente/reserva.
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8110/metrics)" = 404
+          docker compose exec -T api node -e "fetch('http://127.0.0.1:9464/metrics').then((r) => r.text()).then((t) => process.stdout.write(t))" > metrics.txt
+          grep -E '^agenda_bookings_total\{operation="create",result="ok"\} [1-9]' metrics.txt
+          grep -E '^agenda_webhook_delivery_attempts_total\{event="booking.created",result="delivered"\} [1-9]' metrics.txt
+          grep -E '^agenda_webhook_queue_up 1' metrics.txt
+          grep -q '^agenda_process_cpu_seconds_total' metrics.txt
+          for id in "$reserva" "$sala" "$wh"; do
+            if grep -qF "$id" metrics.txt; then echo "id $id apareceu no /metrics"; exit 1; fi
+          done
           docker rm -f receptor > /dev/null
       - name: Reinício mantém o seed idempotente
         run: |

@@ -1,13 +1,15 @@
 import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
 import Fastify, { type FastifyError, type FastifyInstance } from 'fastify';
+import type { IncomingMessage } from 'node:http';
 import { jsonSchemaTransform, serializerCompiler, validatorCompiler, type ZodTypeProvider } from 'fastify-type-provider-zod';
 import type { Config } from './config.js';
 import type { Db } from './db.js';
 import { createHolidayProvider, type HolidayProvider } from './holiday-provider.js';
 import { DEV_KEY } from './keys.js';
+import { createMetrics, type Metrics } from './metrics.js';
 import { RESPOSTAS, respostaOpenApi } from './openapi-responses.js';
-import { ProblemError, sendProblem } from './problem.js';
+import { problemCodeOf, ProblemError, sendProblem } from './problem.js';
 import { availabilityRoutes } from './routes/availability.js';
 import { bookingsRoutes } from './routes/bookings.js';
 import { healthRoutes } from './routes/health.js';
@@ -15,6 +17,14 @@ import { holidaysRoutes } from './routes/holidays.js';
 import { meRoutes } from './routes/me.js';
 import { resourcesRoutes } from './routes/resources.js';
 import { webhooksRoutes } from './routes/webhooks.js';
+import { childSpan, logBindings, parseTraceparent, type Trace } from './tracing.js';
+
+declare module 'fastify' {
+  interface FastifyRequest {
+    /** Trecho desta requisição: filho do `traceparent` recebido ou raiz de um rastreio novo. */
+    trace: Trace;
+  }
+}
 
 export interface Deps {
   config: Config;
@@ -23,6 +33,26 @@ export interface Deps {
   holidays?: HolidayProvider | null;
   /** Relógio da disponibilidade (os testes fixam uma data); padrão: o do sistema. */
   now?: () => Date;
+  /** Métricas Prometheus; omitido = um registro próprio deste app (sem as métricas do processo). */
+  metrics?: Metrics;
+}
+
+/** Operações contadas em agenda_bookings_total, pela rota (modelo) que respondeu. */
+const OPERACOES_DE_RESERVA: Record<string, string> = {
+  'POST /v1/bookings': 'create',
+  'PATCH /v1/bookings/:id': 'update',
+  'POST /v1/bookings/:id/cancel': 'cancel',
+};
+
+/** O trecho nasce junto com o logger da requisição, para que até a 1ª linha ("incoming request") tenha o trace_id. */
+const trechos = new WeakMap<IncomingMessage, Trace>();
+function trechoDe(raw: IncomingMessage): Trace {
+  let trecho = trechos.get(raw);
+  if (!trecho) {
+    trecho = childSpan(parseTraceparent(raw.headers.traceparent));
+    trechos.set(raw, trecho);
+  }
+  return trecho;
 }
 
 const MAX_PROFUNDIDADE = 100;
@@ -46,12 +76,47 @@ function problemaNoTexto(raiz: unknown): string | null {
   return null;
 }
 
-export async function buildApp(entrada: Deps, opcoes: { logger?: boolean } = {}): Promise<FastifyInstance> {
-  const deps: Deps = { ...entrada, holidays: entrada.holidays !== undefined ? entrada.holidays : createHolidayProvider(entrada.config) };
+export async function buildApp(
+  entrada: Deps,
+  opcoes: { logger?: boolean | { stream: NodeJS.WritableStream } } = {},
+): Promise<FastifyInstance> {
+  const deps: Deps = {
+    ...entrada,
+    holidays: entrada.holidays !== undefined ? entrada.holidays : createHolidayProvider(entrada.config),
+    metrics: entrada.metrics ?? createMetrics({ db: entrada.db }),
+  };
+  const metricas = deps.metrics!;
   const app = Fastify({
-    logger: opcoes.logger ? { level: 'info', redact: ['req.headers.authorization'] } : false,
+    logger: opcoes.logger
+      ? { level: 'info', redact: ['req.headers.authorization'], ...(typeof opcoes.logger === 'object' ? { stream: opcoes.logger.stream } : {}) }
+      : false,
     bodyLimit: 64 * 1024,
+    childLoggerFactory: (logger, bindings, opcoesDoLog, raw) =>
+      logger.child({ ...bindings, ...logBindings(trechoDe(raw as IncomingMessage)) }, opcoesDoLog),
   }).withTypeProvider<ZodTypeProvider>();
+
+  app.decorateRequest('trace', null as unknown as Trace);
+  app.addHook('onRequest', async (request) => {
+    request.trace = trechoDe(request.raw);
+  });
+
+  app.addHook('onResponse', async (request, reply) => {
+    const rota = request.routeOptions.url;
+    metricas.httpDuration.observe(
+      { method: request.method, route: rota ?? 'other', status_code: String(reply.statusCode) },
+      reply.elapsedTime / 1000,
+    );
+    const operacao = rota ? OPERACOES_DE_RESERVA[`${request.method} ${rota}`] : undefined;
+    if (operacao) {
+      const resultado =
+        reply.statusCode < 400
+          ? reply.getHeader('idempotent-replayed') === 'true'
+            ? 'replayed'
+            : (problemCodeOf(reply) ?? 'ok')
+          : (problemCodeOf(reply) ?? `http_${reply.statusCode}`);
+      metricas.bookings.inc({ operation: operacao, result: resultado });
+    }
+  });
 
   // O Fastify aceita text/plain por padrão; aqui só JSON, como o 415 documentado diz.
   app.removeContentTypeParser('text/plain');
@@ -90,7 +155,11 @@ export async function buildApp(entrada: Deps, opcoes: { logger?: boolean } = {})
       return sendProblem(reply, new ProblemError(status, 'invalid_request', erro.message));
     }
     request.log.error({ err: erro }, 'erro não tratado');
-    return sendProblem(reply, new ProblemError(500, 'internal_error', 'Erro interno. Tente de novo mais tarde.'));
+    // O trace_id acha no log a linha com o erro, sem expor o detalhe a quem chamou.
+    return sendProblem(
+      reply,
+      new ProblemError(500, 'internal_error', 'Erro interno. Tente de novo mais tarde.', { trace_id: request.trace.traceId }),
+    );
   });
 
   await registerOpenApi(app);
@@ -147,6 +216,7 @@ const PROBLEMA = {
     status: { type: 'integer' },
     code: { type: 'string' },
     detail: { type: 'string' },
+    trace_id: { type: 'string', description: 'Só no 500: o `trace_id` da linha de log com o erro' },
     error: {
       type: 'object',
       description: 'Compatibilidade com os adaptadores do Torque e da controlador_agendas',

@@ -9,9 +9,10 @@ import { fitsSchedule, maxConcurrent } from '../availability.js';
 import { inTransaction, lockHolidays, lockResource } from '../db.js';
 import type { HolidayProvider } from '../holiday-provider.js';
 import { readIdempotencyKey, runIdempotent } from '../idempotency.js';
-import { ProblemError } from '../problem.js';
+import { markNoop, ProblemError } from '../problem.js';
 import { avisoDeFeriados, holidaySnapshot, loadSchedule, type ScheduledResource, type ScheduleOptions } from '../schedule.js';
 import { isSupportedInstant } from '../time.js';
+import { formatTraceparent } from '../tracing.js';
 import { enqueueEvent } from '../webhooks.js';
 
 type Executor = Pick<pg.PoolClient, 'query'>;
@@ -224,18 +225,19 @@ export function bookingsRoutes({ db, holidays }: Deps): FastifyPluginAsync {
         const { resource_id, external_ref, metadata } = request.body;
         const { inicio, fim } = parsePeriod(request.body.starts_at, request.body.ends_at);
         const clientId = request.client.id;
+        const rastreio = formatTraceparent(request.trace);
         const feriados = await feriadosAntes(clientId, resource_id, inicio, fim);
         const resultado = await runIdempotent(db, clientId, chave, 'POST /v1/bookings', request.body, async (tx) => {
           assertNotPast(inicio);
           const recurso = await lockedResourceOf(tx, clientId, resource_id);
           await assertBookable(tx, clientId, recurso, inicio, fim, { holidays: feriados, onHolidayFallback: avisoDeFeriados(request) });
           const { rows } = await tx.query<{ id: string }>(
-            `INSERT INTO bookings (client_id, resource_id, starts_at, ends_at, external_ref, metadata)
-             VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-            [clientId, recurso.id, inicio.toJSDate(), fim.toJSDate(), external_ref ?? null, JSON.stringify(metadata ?? {})],
+            `INSERT INTO bookings (client_id, resource_id, starts_at, ends_at, external_ref, metadata, traceparent)
+             VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+            [clientId, recurso.id, inicio.toJSDate(), fim.toJSDate(), external_ref ?? null, JSON.stringify(metadata ?? {}), rastreio],
           );
           const reserva = presentBooking(await bookingOf(tx, clientId, rows[0]!.id));
-          await enqueueEvent(tx, clientId, 'booking.created', reserva);
+          await enqueueEvent(tx, clientId, 'booking.created', reserva, rastreio);
           return { status: 201, body: reserva };
         });
         if (!resultado.replayed) reply.header('location', `/v1/bookings/${resultado.body.id}`);
@@ -337,7 +339,7 @@ export function bookingsRoutes({ db, holidays }: Deps): FastifyPluginAsync {
           await tx.query(
             `UPDATE bookings SET resource_id = $2, starts_at = $3, ends_at = $4,
                external_ref = CASE WHEN $5 THEN $6 ELSE external_ref END,
-               metadata = COALESCE($7::jsonb, metadata), updated_at = now()
+               metadata = COALESCE($7::jsonb, metadata), updated_at = now(), traceparent = $8
              WHERE id = $1`,
             [
               atual.id,
@@ -347,24 +349,32 @@ export function bookingsRoutes({ db, holidays }: Deps): FastifyPluginAsync {
               corpo.external_ref !== undefined,
               corpo.external_ref ?? null,
               corpo.metadata === undefined ? null : JSON.stringify(corpo.metadata),
+              formatTraceparent(request.trace),
             ],
           );
           const reserva = presentBooking(await bookingOf(tx, clientId, atual.id));
-          if (mudouHorario) await enqueueEvent(tx, clientId, 'booking.moved', reserva);
+          if (mudouHorario) await enqueueEvent(tx, clientId, 'booking.moved', reserva, formatTraceparent(request.trace));
           return reserva;
         });
       },
     );
 
-    app.post('/v1/bookings/:id/cancel', { ...escrita, schema: { params: z.object({ id: z.string() }) } }, async (request) => {
+    app.post('/v1/bookings/:id/cancel', { ...escrita, schema: { params: z.object({ id: z.string() }) } }, async (request, reply) => {
       const clientId = request.client.id;
       // Idempotente: cancelar de novo devolve a mesma reserva cancelada (200).
       return inTransaction(db, async (tx) => {
         const atual = await bookingOf(tx, clientId, request.params.id, true);
-        if (atual.status === 'cancelled') return presentBooking(atual);
-        await tx.query("UPDATE bookings SET status = 'cancelled', cancelled_at = now(), updated_at = now() WHERE id = $1", [atual.id]);
+        if (atual.status === 'cancelled') {
+          markNoop(reply, 'already_cancelled');
+          return presentBooking(atual);
+        }
+        const rastreio = formatTraceparent(request.trace);
+        await tx.query(
+          "UPDATE bookings SET status = 'cancelled', cancelled_at = now(), updated_at = now(), traceparent = $2 WHERE id = $1",
+          [atual.id, rastreio],
+        );
         const reserva = presentBooking(await bookingOf(tx, clientId, atual.id));
-        await enqueueEvent(tx, clientId, 'booking.cancelled', reserva);
+        await enqueueEvent(tx, clientId, 'booking.cancelled', reserva, rastreio);
         return reserva;
       });
     });
