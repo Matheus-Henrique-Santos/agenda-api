@@ -232,10 +232,18 @@ jobs:
           v1=$(echo "$sig" | sed -E 's/.*v1=([0-9a-f]+).*/\1/')
           esperado=$( { printf '%s.' "$t"; cat corpo.json; } | openssl dgst -sha256 -hmac "$segredo" | awk '{print $NF}')
           test "$v1" = "$esperado"
+          for _ in $(seq 1 20); do
+            [ "$(curl -fsS "localhost:8110/v1/webhooks/$wh/deliveries" -H "$H" | jq -r '.data[0].status')" = delivered ] && break
+            sleep 0.5
+          done
+          curl -fsS "localhost:8110/v1/webhooks/$wh/deliveries" -H "$H" | jq -e '.data[0].status == "delivered" and .data[0].attempts == 1'
+          # (depois de 'delivered': o log e o contador da entrega saem antes do UPDATE no banco)
           # Rastreio W3C: o webhook continua o trace de quem reservou, e o log da API tem o mesmo trace_id.
           echo "$linha" | jq -e --arg t "$rastreio" '.tp | test("^00-" + $t + "-[0-9a-f]{16}-01$")'
-          docker compose logs api | grep -F "\"trace_id\":\"$rastreio\"" | grep -q 'webhook entregue'
-          docker compose logs api | grep -F "\"trace_id\":\"$rastreio\"" | grep -q 'request completed'
+          docker compose logs api > api.log
+          grep -F "\"trace_id\":\"$rastreio\"" api.log > rastreio.log
+          grep -q 'webhook entregue' rastreio.log
+          grep -q 'request completed' rastreio.log
           # /metrics só no listener interno (porta não publicada) e sem id de cliente/reserva.
           test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8110/metrics)" = 404
           docker compose exec -T api node -e "fetch('http://127.0.0.1:9464/metrics').then((r) => r.text()).then((t) => process.stdout.write(t))" > metrics.txt
@@ -243,13 +251,9 @@ jobs:
           grep -E '^agenda_webhook_delivery_attempts_total\{event="booking.created",result="delivered"\} [1-9]' metrics.txt
           grep -E '^agenda_webhook_queue_up 1' metrics.txt
           grep -q '^agenda_process_cpu_seconds_total' metrics.txt
-          ! grep -qF "$reserva" metrics.txt
-          ! grep -qF "$sala" metrics.txt
-          for _ in $(seq 1 20); do
-            [ "$(curl -fsS "localhost:8110/v1/webhooks/$wh/deliveries" -H "$H" | jq -r '.data[0].status')" = delivered ] && break
-            sleep 0.5
+          for id in "$reserva" "$sala" "$wh"; do
+            if grep -qF "$id" metrics.txt; then echo "id $id apareceu no /metrics"; exit 1; fi
           done
-          curl -fsS "localhost:8110/v1/webhooks/$wh/deliveries" -H "$H" | jq -e '.data[0].status == "delivered" and .data[0].attempts == 1'
           docker rm -f receptor > /dev/null
       - name: Reinício mantém o seed idempotente
         run: |

@@ -20,7 +20,13 @@ export interface Metrics {
 /** Contagem da fila é cacheada: vários Prometheus (ou um scrape a cada segundo) não viram uma consulta cada. */
 const CACHE_FILA_MS = 5000;
 
-export function createMetrics(opcoes: { db?: Db; defaults?: boolean } = {}): Metrics {
+/**
+ * Teto de espera pela contagem da fila: banco lento, fora ou pool esgotado não pode segurar o scrape inteiro
+ * (as métricas sumiriam justo no incidente). Estourou → agenda_webhook_queue_up 0 e a fila sai da resposta.
+ */
+const TIMEOUT_FILA_MS = 1500;
+
+export function createMetrics(opcoes: { db?: Db; defaults?: boolean; queueTimeoutMs?: number } = {}): Metrics {
   const registry = new Registry();
   // Métricas do processo (CPU, memória, event loop, GC): só no `serve`. Nos testes, vários apps no mesmo processo.
   if (opcoes.defaults) collectDefaultMetrics({ register: registry, prefix: 'agenda_' });
@@ -66,11 +72,13 @@ export function createMetrics(opcoes: { db?: Db; defaults?: boolean } = {}): Met
   if (db) {
     type Fila = { em: number; due: number; scheduled: number; oldest: number };
     let lido: Fila | null = null;
-    let lendo: Promise<Fila> | null = null;
-    // Os três medidores da fila saem de uma consulta só (o scrape chama os collect() ao mesmo tempo).
-    const ler = (): Promise<Fila> => {
-      if (lido && Date.now() - lido.em < CACHE_FILA_MS) return Promise.resolve(lido);
-      lendo ??= (async () => {
+    let consulta: Promise<Fila> | null = null;
+    const prazo = opcoes.queueTimeoutMs ?? TIMEOUT_FILA_MS;
+    // Os três medidores da fila saem de uma consulta só (o scrape chama os collect() ao mesmo tempo). Uma consulta
+    // presa não é repetida a cada scrape: os seguintes esperam a mesma, até o prazo, sem empilhar conexões.
+    const ler = async (): Promise<Fila> => {
+      if (lido && Date.now() - lido.em < CACHE_FILA_MS) return lido;
+      consulta ??= (async () => {
         // Só pendentes: o índice parcial (webhook_id, next_attempt_at) WHERE pending cobre a contagem, sem varrer o histórico.
         const { rows } = await db.query<{ due: string; scheduled: string; oldest: number | null }>(
           `SELECT count(*) FILTER (WHERE next_attempt_at <= now()) AS due,
@@ -81,12 +89,23 @@ export function createMetrics(opcoes: { db?: Db; defaults?: boolean } = {}): Met
         const linha = rows[0]!;
         lido = { em: Date.now(), due: Number(linha.due), scheduled: Number(linha.scheduled), oldest: linha.oldest ?? 0 };
         return lido;
-      })().finally(() => (lendo = null));
-      return lendo;
+      })().finally(() => (consulta = null));
+      let timer: NodeJS.Timeout | undefined;
+      const estouro = new Promise<never>((_, rejeitar) => {
+        timer = setTimeout(() => rejeitar(new Error(`contagem da fila passou de ${prazo} ms`)), prazo);
+        timer.unref();
+      });
+      try {
+        return await Promise.race([consulta, estouro]);
+      } finally {
+        clearTimeout(timer);
+      }
     };
     new Gauge({
       name: 'agenda_webhook_queue',
-      help: 'Entregas de webhook pendentes: due (vencidas, esperando vaga) e scheduled (nova tentativa agendada).',
+      help:
+        'Entregas de webhook pendentes no banco (todas as réplicas veem o mesmo valor: use max, não sum): due (vencidas, ' +
+        'esperando vaga) e scheduled (nova tentativa agendada ou em andamento).',
       labelNames: ['state'] as const,
       registers: [registry],
       async collect() {

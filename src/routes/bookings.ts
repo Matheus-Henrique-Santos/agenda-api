@@ -9,7 +9,7 @@ import { fitsSchedule, maxConcurrent } from '../availability.js';
 import { inTransaction, lockHolidays, lockResource } from '../db.js';
 import type { HolidayProvider } from '../holiday-provider.js';
 import { readIdempotencyKey, runIdempotent } from '../idempotency.js';
-import { ProblemError } from '../problem.js';
+import { markNoop, ProblemError } from '../problem.js';
 import { avisoDeFeriados, holidaySnapshot, loadSchedule, type ScheduledResource, type ScheduleOptions } from '../schedule.js';
 import { isSupportedInstant } from '../time.js';
 import { formatTraceparent } from '../tracing.js';
@@ -359,12 +359,15 @@ export function bookingsRoutes({ db, holidays }: Deps): FastifyPluginAsync {
       },
     );
 
-    app.post('/v1/bookings/:id/cancel', { ...escrita, schema: { params: z.object({ id: z.string() }) } }, async (request) => {
+    app.post('/v1/bookings/:id/cancel', { ...escrita, schema: { params: z.object({ id: z.string() }) } }, async (request, reply) => {
       const clientId = request.client.id;
       // Idempotente: cancelar de novo devolve a mesma reserva cancelada (200).
       return inTransaction(db, async (tx) => {
         const atual = await bookingOf(tx, clientId, request.params.id, true);
-        if (atual.status === 'cancelled') return presentBooking(atual);
+        if (atual.status === 'cancelled') {
+          markNoop(reply, 'already_cancelled');
+          return presentBooking(atual);
+        }
         const rastreio = formatTraceparent(request.trace);
         await tx.query(
           "UPDATE bookings SET status = 'cancelled', cancelled_at = now(), updated_at = now(), traceparent = $2 WHERE id = $1",

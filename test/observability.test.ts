@@ -219,6 +219,9 @@ describe('GET /metrics (listener separado)', () => {
     const conflito = await app.inject({ method: 'POST', url: '/v1/bookings', headers: auth(), payload: { ...corpo, external_ref: null } });
     expect(conflito.json().code).toBe('slot_unavailable');
     await app.inject({ method: 'POST', url: `/v1/bookings/${ok.json().id}/cancel`, headers: auth() });
+    await app.inject({ method: 'POST', url: `/v1/bookings/${ok.json().id}/cancel`, headers: auth() });
+    // A entrega roda aqui mesmo: o teste não depende de outro ter entregado antes.
+    while ((await deliverDue({ db, config: config(), metrics })) > 0);
     await app.inject({ method: 'GET', url: `/v1/bookings/${ok.json().id}`, headers: auth() });
     await app.inject({ method: 'GET', url: '/nao-existe' });
 
@@ -235,6 +238,8 @@ describe('GET /metrics (listener separado)', () => {
       expect(valor('agenda_bookings_total{operation="create",result="replayed"}')).toBe(1);
       expect(valor('agenda_bookings_total{operation="create",result="slot_unavailable"}')).toBe(1);
       expect(valor('agenda_bookings_total{operation="cancel",result="ok"}')).toBeGreaterThanOrEqual(1);
+      // Cancelar de novo devolve 200, mas não conta como cancelamento.
+      expect(valor('agenda_bookings_total{operation="cancel",result="already_cancelled"}')).toBe(1);
       // A rota vai como modelo; a requisição sem rota cai em "other".
       expect(texto).toMatch(/agenda_http_request_duration_seconds_count\{method="GET",route="\/v1\/bookings\/:id",status_code="200"\} \d+/);
       expect(texto).toMatch(/agenda_http_request_duration_seconds_count\{method="GET",route="other",status_code="404"\} \d+/);
@@ -261,5 +266,21 @@ describe('GET /metrics (listener separado)', () => {
     const texto = await semBanco.registry.metrics();
     expect(texto).toMatch(/^agenda_webhook_queue_up 0$/m);
     expect(texto).not.toMatch(/agenda_webhook_queue\{/);
+  });
+
+  it('banco que não responde (ou pool esgotado): o scrape sai no prazo, sem a fila, e não empilha consultas', async () => {
+    let consultas = 0;
+    const preso = { query: () => (consultas++, new Promise(() => undefined)) } as unknown as Db;
+    const travado = createMetrics({ db: preso, queueTimeoutMs: 200 });
+    travado.bookings.inc({ operation: 'create', result: 'ok' });
+    for (let i = 0; i < 2; i++) {
+      const inicio = Date.now();
+      const texto = await travado.registry.metrics();
+      expect(Date.now() - inicio).toBeLessThan(2000);
+      expect(texto).toMatch(/^agenda_webhook_queue_up 0$/m);
+      expect(texto).not.toMatch(/agenda_webhook_queue\{/);
+      expect(texto).toMatch(/^agenda_bookings_total\{operation="create",result="ok"\} 1$/m);
+    }
+    expect(consultas).toBe(1);
   });
 });

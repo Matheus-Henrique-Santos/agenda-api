@@ -112,7 +112,7 @@ export async function buildApp(
         reply.statusCode < 400
           ? reply.getHeader('idempotent-replayed') === 'true'
             ? 'replayed'
-            : 'ok'
+            : (problemCodeOf(reply) ?? 'ok')
           : (problemCodeOf(reply) ?? `http_${reply.statusCode}`);
       metricas.bookings.inc({ operation: operacao, result: resultado });
     }

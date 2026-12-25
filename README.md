@@ -203,14 +203,14 @@ Todo erro é `application/problem+json`:
 
 ## Observabilidade
 
-- **Rastreio W3C**: toda requisição aceita o cabeçalho [`traceparent`](https://www.w3.org/TR/trace-context/) (inválido ou ausente → rastreio novo) e abre um trecho próprio. Todas as linhas de log da requisição (JSON do pino) trazem `trace_id` e `span_id`; o rastreio da última mudança fica em `bookings.traceparent` e o de cada evento em `webhook_deliveries.traceparent`. Cada tentativa de entrega de webhook é um trecho filho, vai no cabeçalho `traceparent` e gera a linha `webhook entregue` / `falha ao entregar webhook` com o mesmo `trace_id` (sem URL nem segredo). Lembretes abrem rastreio próprio (linha `lembrete emitido`). Um 500 devolve `trace_id` no corpo para achar o erro no log.
+- **Rastreio W3C**: toda requisição aceita o cabeçalho [`traceparent`](https://www.w3.org/TR/trace-context/) (inválido ou ausente → rastreio novo) e abre um trecho próprio. Todas as linhas de log da requisição (JSON do pino) trazem `trace_id` e `span_id`; o rastreio da última mudança fica em `bookings.traceparent` e o de cada evento em `webhook_deliveries.traceparent`. Cada tentativa de entrega de webhook é um trecho filho, vai no cabeçalho `traceparent` e gera a linha `webhook entregue` / `falha ao entregar webhook` com o mesmo `trace_id` (sem URL nem segredo). Lembretes abrem rastreio próprio (linha `lembrete emitido`). Um 500 devolve `trace_id` no corpo para achar o erro no log. O `tracestate` ainda não é repassado.
 - **Métricas Prometheus**: `GET /metrics` num listener separado, ligado por `METRICS_ADDR` (`:9464`, `127.0.0.1:9464`; vazio = desligado). No compose ele fica em `:9464` só na rede interna, sem porta publicada; a API pública responde 404 em `/metrics`. Séries:
 
 | Métrica | Rótulos | O que mede |
 |---|---|---|
-| `agenda_bookings_total` | `operation` (create, update, cancel), `result` (ok, replayed ou o `code` do erro, ex.: `slot_unavailable`) | Pedidos de reserva por resultado |
+| `agenda_bookings_total` | `operation` (create, update, cancel), `result` (ok, replayed, already_cancelled ou o `code` do erro, ex.: `slot_unavailable`) | Pedidos de reserva por resultado |
 | `agenda_http_request_duration_seconds` | `method`, `route` (modelo, ex.: `/v1/bookings/:id`; sem rota = `other`), `status_code` | Latência por rota |
-| `agenda_webhook_queue` | `state` (due, scheduled) | Entregas pendentes (lidas do banco, cache de 5 s) |
+| `agenda_webhook_queue` | `state` (due, scheduled) | Entregas pendentes no banco (cache de 5 s, prazo de 1,5 s; `scheduled` inclui as em andamento). Toda réplica vê o mesmo valor: use `max`, não `sum` |
 | `agenda_webhook_queue_oldest_due_seconds`, `agenda_webhook_queue_up` | — | Espera da vencida mais antiga; 0 se a leitura da fila falhou |
 | `agenda_webhook_delivery_attempts_total`, `agenda_webhook_delivery_duration_seconds` | `event`, `result` (delivered, retry, failed) | Tentativas de entrega |
 | `agenda_webhook_deliveries_in_flight`, `agenda_reminders_emitted_total` | — | Entregas em andamento no processo; lembretes emitidos |
