@@ -5,6 +5,7 @@ import { createClient, seedDevClient } from './clients.js';
 import { loadConfig } from './config.js';
 import { createPool, migrate } from './db.js';
 import { DEV_KEY, parseScopes } from './keys.js';
+import { createMetrics, startMetricsServer } from './metrics.js';
 import { sweepIdempotencyKeys } from './idempotency.js';
 import { startReminderLoop } from './reminders.js';
 import { startDeliveryLoop } from './webhooks.js';
@@ -17,9 +18,17 @@ async function serve(): Promise<void> {
     const criado = await seedDevClient(db);
     console.log(`chave dev ${criado ? 'criada' : 'já existe'}: ${DEV_KEY} (cliente "Matheus"; só desenvolvimento)`);
   }
-  const app = await buildApp({ config, db }, { logger: true });
-  const pararEntregas = startDeliveryLoop({ db, config }, config.WEBHOOKS_POLL_MS, (m, e) => app.log.error({ err: e }, m));
-  const pararLembretes = startReminderLoop(db, config.REMINDERS_POLL_MS, (m, e) => app.log.error({ err: e }, m));
+  const metrics = createMetrics({ db, defaults: true });
+  const app = await buildApp({ config, db, metrics }, { logger: true });
+  const pararEntregas = startDeliveryLoop({ db, config, metrics, log: app.log }, config.WEBHOOKS_POLL_MS, (m, e) =>
+    app.log.error({ err: e }, m),
+  );
+  const pararLembretes = startReminderLoop(db, config.REMINDERS_POLL_MS, (m, e) => app.log.error({ err: e }, m), {
+    metrics,
+    log: app.log,
+  });
+  const servidorDeMetricas = config.METRICS_ADDR ? await startMetricsServer(metrics.registry, config.METRICS_ADDR) : null;
+  if (servidorDeMetricas) app.log.info({ port: servidorDeMetricas.port }, 'métricas Prometheus em /metrics (listener separado)');
   const varrer = () =>
     sweepIdempotencyKeys(db, config.IDEMPOTENCY_TTL_HOURS).catch((e) => app.log.error({ err: e }, 'falha ao varrer Idempotency-Key'));
   const varredura = setInterval(varrer, config.IDEMPOTENCY_SWEEP_MS);
@@ -27,6 +36,7 @@ async function serve(): Promise<void> {
   const encerrar = async () => {
     clearInterval(varredura);
     await app.close();
+    await servidorDeMetricas?.close();
     await pararLembretes();
     await pararEntregas();
     await db.end();

@@ -34,6 +34,8 @@ services:
       CALENDARIO_API_KEY: ${CALENDARIO_API_KEY:-}
       CALENDARIO_API_TIMEOUT_MS: ${CALENDARIO_API_TIMEOUT_MS:-2000}
       CALENDARIO_API_CACHE_SECONDS: ${CALENDARIO_API_CACHE_SECONDS:-300}
+      # Prometheus: GET /metrics nesta porta, só na rede do compose (de propósito sem `ports`).
+      METRICS_ADDR: ":9464"
     extra_hosts:
       # Receptor de webhook rodando no PC (fora de produção): http://host.docker.internal:<porta>
       - "host.docker.internal:host-gateway"

@@ -238,3 +238,30 @@ describe('CalendarioApiProvider (contrato do GET /v1/holidays do calendario-api)
     expect(() => loadConfig({ ...base, HOLIDAY_DRIVER: 'calendario-api', CALENDARIO_API_URL: 'ftp://cal', CALENDARIO_API_KEY: 'k' })).toThrow();
   });
 });
+
+describe('rastreio e endereço das métricas', () => {
+  it('parseTraceparent: só o bit sampled, versões futuras com campos extras, rejeita o resto', async () => {
+    const { parseTraceparent, childSpan, formatTraceparent } = await import('../src/tracing.js');
+    const t = '4bf92f3577b34da6a3ce929d0e0e4736';
+    const s = '00f067aa0ba902b7';
+    expect(parseTraceparent(`00-${t}-${s}-01`)).toEqual({ traceId: t, spanId: s, sampled: true });
+    expect(parseTraceparent(`00-${t}-${s}-fe`)).toEqual({ traceId: t, spanId: s, sampled: false });
+    expect(parseTraceparent(`01-${t}-${s}-03-futuro`)).toEqual({ traceId: t, spanId: s, sampled: true });
+    for (const invalido of [`00-${t}-${s}-01-x`, `ff-${t}-${s}-01`, `00-${t}-${s}`, `00-${t.slice(1)}-${s}-01`, 'x'.repeat(600), 42, null]) {
+      expect(parseTraceparent(invalido)).toBeNull();
+    }
+    const filho = childSpan(parseTraceparent(`00-${t}-${s}-00`));
+    expect(formatTraceparent(filho)).toMatch(new RegExp(`^00-${t}-[0-9a-f]{16}-00$`));
+    expect(childSpan(null).sampled).toBe(true);
+  });
+
+  it('METRICS_ADDR: [host]:porta; vazio desliga; formato errado recusa a config', async () => {
+    const { parseMetricsAddr } = await import('../src/metrics.js');
+    expect(parseMetricsAddr(':9464')).toEqual({ host: '0.0.0.0', port: 9464 });
+    expect(parseMetricsAddr('127.0.0.1:9464')).toEqual({ host: '127.0.0.1', port: 9464 });
+    expect(parseMetricsAddr('[::1]:9464')).toEqual({ host: '::1', port: 9464 });
+    for (const errado of ['9464', 'localhost', ':70000', 'a:b:1']) expect(() => parseMetricsAddr(errado)).toThrow(/METRICS_ADDR/);
+    expect(loadConfig({ DATABASE_URL: 'postgres://x', METRICS_ADDR: '' }).METRICS_ADDR).toBeUndefined();
+    expect(() => loadConfig({ DATABASE_URL: 'postgres://x', METRICS_ADDR: '9464' })).toThrow(/METRICS_ADDR/);
+  });
+});

@@ -1,6 +1,13 @@
 import type { Db } from './db.js';
 import { presentBooking, SELECT_BOOKING, type BookingRow } from './routes/bookings.js';
+import type { Metrics } from './metrics.js';
+import { childSpan, formatTraceparent, logBindings, type Logger } from './tracing.js';
 import { enqueueEvent } from './webhooks.js';
+
+export interface ReminderDeps {
+  metrics?: Metrics;
+  log?: Logger;
+}
 
 /**
  * Emite booking.reminder para as reservas confirmadas que chegaram na antecedência de lembrete do recurso
@@ -9,8 +16,9 @@ import { enqueueEvent } from './webhooks.js';
  * um lembrete para o novo horário; cancelada sai da busca. A reserva fica travada (FOR UPDATE) até o COMMIT:
  * um cancelamento em andamento é pulado (SKIP LOCKED) e, se confirmar, a reserva não volta mais na busca;
  * um cancelamento que chega depois espera o lembrete já decidido. Devolve quantos lembretes emitiu.
+ * Cada lembrete abre um rastreio próprio (é uma operação nova, horas depois da reserva), levado ao webhook.
  */
-export async function emitDueReminders(db: Db, limite = 200): Promise<number> {
+export async function emitDueReminders(db: Db, limite = 200, deps: ReminderDeps = {}): Promise<number> {
   const tx = await db.connect();
   try {
     await tx.query('BEGIN');
@@ -34,14 +42,23 @@ export async function emitDueReminders(db: Db, limite = 200): Promise<number> {
                  (SELECT client_id FROM bookings WHERE id = booking_id) AS client_id`,
       [limite],
     );
+    const emitidos: Array<{ trace: ReturnType<typeof childSpan>; booking_id: string; offset_minutes: number }> = [];
     for (const lembrete of rows) {
       const { rows: reservas } = await tx.query<BookingRow>(`${SELECT_BOOKING} WHERE b.id = $1`, [lembrete.booking_id]);
-      await enqueueEvent(tx, lembrete.client_id, 'booking.reminder', {
-        ...presentBooking(reservas[0]!),
-        reminder_offset_minutes: lembrete.offset_minutes,
-      });
+      const trace = childSpan(null);
+      await enqueueEvent(
+        tx,
+        lembrete.client_id,
+        'booking.reminder',
+        { ...presentBooking(reservas[0]!), reminder_offset_minutes: lembrete.offset_minutes },
+        formatTraceparent(trace),
+      );
+      emitidos.push({ trace, booking_id: lembrete.booking_id, offset_minutes: lembrete.offset_minutes });
     }
     await tx.query('COMMIT');
+    // Só depois do COMMIT: um ROLLBACK não deixa log nem contagem de lembrete que não existiu.
+    for (const { trace, ...lembrete } of emitidos) deps.log?.info({ ...logBindings(trace), ...lembrete }, 'lembrete emitido');
+    deps.metrics?.reminders.inc(emitidos.length);
     return rows.length;
   } catch (erro) {
     await tx.query('ROLLBACK').catch(() => undefined);
@@ -52,13 +69,18 @@ export async function emitDueReminders(db: Db, limite = 200): Promise<number> {
 }
 
 /** Laço de lembretes do processo `serve`; devolve a função que para o laço. */
-export function startReminderLoop(db: Db, intervaloMs: number, log: (m: string, e: unknown) => void): () => Promise<void> {
+export function startReminderLoop(
+  db: Db,
+  intervaloMs: number,
+  log: (m: string, e: unknown) => void,
+  deps: ReminderDeps = {},
+): () => Promise<void> {
   let parado = false;
   let acordar: () => void = () => undefined;
   const ciclo = (async () => {
     while (!parado) {
       try {
-        while (!parado && (await emitDueReminders(db)) > 0);
+        while (!parado && (await emitDueReminders(db, 200, deps)) > 0);
       } catch (erro) {
         log('falha ao emitir lembretes', erro);
       }

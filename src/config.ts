@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { parseMetricsAddr } from './metrics.js';
 
 const booleano = z
   .enum(['true', 'false', '1', '0', ''])
@@ -31,6 +32,17 @@ const esquema = z.object({
   CALENDARIO_API_KEY: opcional(z.string().min(1)),
   CALENDARIO_API_TIMEOUT_MS: z.coerce.number().int().min(100).max(30_000).default(2000),
   CALENDARIO_API_CACHE_SECONDS: z.coerce.number().int().min(0).max(86_400).default(300),
+  // GET /metrics (Prometheus) num listener à parte, ex.: ":9464". Vazio = desligado.
+  METRICS_ADDR: opcional(
+    z.string().refine((v) => {
+      try {
+        parseMetricsAddr(v);
+        return true;
+      } catch {
+        return false;
+      }
+    }, 'use [host]:porta, ex.: :9464 ou 127.0.0.1:9464'),
+  ),
 });
 
 export type Config = z.infer<typeof esquema>;

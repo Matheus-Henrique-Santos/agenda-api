@@ -41,6 +41,14 @@ export function problemBody(erro: ProblemError): Record<string, unknown> {
   };
 }
 
+const codigos = new WeakMap<FastifyReply, string>();
+
+/** O `code` do problem+json que saiu nesta resposta (a métrica de reservas conta por ele). */
+export function problemCodeOf(reply: FastifyReply): string | undefined {
+  return codigos.get(reply);
+}
+
 export function sendProblem(reply: FastifyReply, erro: ProblemError): FastifyReply {
+  codigos.set(reply, erro.code);
   return reply.code(erro.status).type('application/problem+json').send(problemBody(erro));
 }
