@@ -13,7 +13,7 @@ import { startDeliveryLoop } from './webhooks.js';
 async function serve(): Promise<void> {
   const config = loadConfig();
   const db = createPool(config.DATABASE_URL);
-  if (config.AUTO_MIGRATE) await migrate(db);
+  if (config.AUTO_MIGRATE) await migrate(db, { aviso: (m) => console.warn(m) });
   if (config.DEV_SEED) {
     const criado = await seedDevClient(db);
     console.log(`chave dev ${criado ? 'criada' : 'já existe'}: ${DEV_KEY} (cliente "Matheus"; só desenvolvimento)`);
@@ -54,7 +54,7 @@ async function principal(argv: string[]): Promise<void> {
       return serve();
     case 'migrate': {
       const db = createPool(loadConfig().DATABASE_URL);
-      const novas = await migrate(db);
+      const novas = await migrate(db, { aviso: (m) => console.warn(m) });
       console.log(novas.length ? `aplicadas: ${novas.join(', ')}` : 'nada a aplicar');
       await db.end();
       return;

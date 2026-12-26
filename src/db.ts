@@ -1,4 +1,5 @@
 import { readdir, readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 
@@ -57,7 +58,27 @@ export async function lockHolidays(tx: Pick<pg.PoolClient, 'query'>, clientId: s
 }
 
 /** Aplica, em ordem e uma única vez, os arquivos migrations/NNN_*.sql. */
-export async function migrate(db: Db): Promise<string[]> {
+export interface MigrateOptions {
+  /** Pasta das migrations (testes); padrão: migrations/ do pacote. */
+  pasta?: string;
+  /** Quantas vezes tentar uma migration que bate no lock_timeout (55P03) antes de desistir. Padrão 5. */
+  tentativas?: number;
+  /** Espera antes da 2ª tentativa; dobra a cada nova (500 ms, 1 s, 2 s, 4 s). */
+  esperaMs?: number;
+  /** Aviso a cada nova tentativa (o cli manda para o console). */
+  aviso?: (msg: string) => void;
+}
+
+/** lock_not_available: a migration desistiu de esperar a trava (SET LOCAL lock_timeout) atrás de outra transação. */
+const LOCK_NOT_AVAILABLE = '55P03';
+
+/**
+ * Aplica as migrations novas, uma por transação, sob uma trava consultiva (duas réplicas subindo juntas não
+ * aplicam a mesma). Migration que bate no lock_timeout (uma transação longa segurando a tabela) é desfeita e
+ * tentada de novo com espera crescente, em vez de derrubar o deploy na 1ª vez; qualquer outro erro falha na hora.
+ */
+export async function migrate(db: Db, opcoes: MigrateOptions = {}): Promise<string[]> {
+  const { pasta = pastaMigrations, tentativas = 5, esperaMs = 500, aviso } = opcoes;
   const cliente = await db.connect();
   try {
     await cliente.query('SELECT pg_advisory_lock(728392)');
@@ -66,19 +87,29 @@ export async function migrate(db: Db): Promise<string[]> {
     );
     const { rows } = await cliente.query<{ name: string }>('SELECT name FROM schema_migrations');
     const aplicadas = new Set(rows.map((r) => r.name));
-    const arquivos = (await readdir(pastaMigrations)).filter((f) => /^\d+_.+\.sql$/.test(f)).sort();
+    const arquivos = (await readdir(pasta)).filter((f) => /^\d+_.+\.sql$/.test(f)).sort();
     const novas: string[] = [];
     for (const arquivo of arquivos) {
       if (aplicadas.has(arquivo)) continue;
-      const sql = await readFile(pastaMigrations + arquivo, 'utf8');
-      await cliente.query('BEGIN');
-      try {
-        await cliente.query(sql);
-        await cliente.query('INSERT INTO schema_migrations (name) VALUES ($1)', [arquivo]);
-        await cliente.query('COMMIT');
-      } catch (erro) {
-        await cliente.query('ROLLBACK');
-        throw new Error(`migration ${arquivo} falhou: ${(erro as Error).message}`);
+      const sql = await readFile(join(pasta, arquivo), 'utf8');
+      for (let tentativa = 1; ; tentativa++) {
+        await cliente.query('BEGIN');
+        try {
+          await cliente.query(sql);
+          await cliente.query('INSERT INTO schema_migrations (name) VALUES ($1)', [arquivo]);
+          await cliente.query('COMMIT');
+          break;
+        } catch (erro) {
+          await cliente.query('ROLLBACK');
+          const travada = (erro as { code?: string }).code === LOCK_NOT_AVAILABLE;
+          if (!travada || tentativa >= tentativas) {
+            const vezes = travada ? ` (${tentativa} tentativas esperando a trava)` : '';
+            throw new Error(`migration ${arquivo} falhou${vezes}: ${(erro as Error).message}`, { cause: erro });
+          }
+          const espera = esperaMs * 2 ** (tentativa - 1);
+          aviso?.(`migration ${arquivo}: tabela ocupada por outra transação (lock_timeout); nova tentativa em ${espera} ms (${tentativa + 1}/${tentativas})`);
+          await new Promise((r) => setTimeout(r, espera));
+        }
       }
       novas.push(arquivo);
     }
